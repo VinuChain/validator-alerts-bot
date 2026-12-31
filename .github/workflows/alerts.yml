@@ -1,0 +1,58 @@
+name: Validator alerts
+
+on:
+  schedule:
+    # Off the round minutes: GitHub delays or drops scheduled runs at busy times.
+    - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the messages in the log without posting or saving anything
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # saves what has been reported to the "state" branch
+
+concurrency:
+  group: validator-alerts
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Load saved state
+        run: |
+          # Never post what could not be remembered, or it would repeat every run.
+          git push --quiet --dry-run origin HEAD:refs/heads/write-check
+          refs=$(git ls-remote origin refs/heads/state) # a failed lookup stops the run here
+          git worktree add --quiet --detach ../state
+          cd ../state
+          if [ -n "$refs" ]; then
+            git fetch --quiet --depth=1 origin state
+            git checkout --quiet -B state FETCH_HEAD
+          else
+            git checkout --quiet --orphan state
+            git rm -rfq .
+          fi
+
+      - name: Check validators
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_FILE: ../state/state.json
+          DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: node bot.mjs --once $DRY_RUN_FLAG
+
+      - name: Save state
+        working-directory: ../state
+        run: |
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --quiet -m "state: $(date -u +%FT%TZ)"
+          git push --quiet origin HEAD:refs/heads/state

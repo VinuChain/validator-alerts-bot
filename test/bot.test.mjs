@@ -1,0 +1,133 @@
+// Runs the real bot.mjs against a fake RPC node and a fake Telegram.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const bot = fileURLToPath(new URL('../bot.mjs', import.meta.url));
+const run = promisify(execFile);
+const word = (n) => BigInt(n).toString(16).padStart(64, '0');
+const hex = (...values) => `0x${values.map(word).join('')}`;
+
+async function harness(t) {
+  const world = { epoch: 100, validators: [{ offline: 0 }, { offline: 7200 }], sent: [], telegramError: null, rpcFail: false };
+  const answer = ({ method, params, id }) => {
+    if (method === 'eth_blockNumber') return { id, result: '0x10' };
+    const data = params[0].data;
+    const selector = data.slice(0, 10);
+    const args = (data.slice(10).match(/.{64}/g) ?? []).map((w) => Number(BigInt(`0x${w}`)));
+    if (world.rpcFail && selector === '0xe261641a') return { id, error: { message: 'boom' } };
+    const results = {
+      '0x7cacb1d6': () => hex(world.epoch),
+      '0xc7be95de': () => hex(world.validators.length),
+      '0x2cedb097': () => hex(7200, 432000),
+      '0xb88a37e2': () => hex(32, world.validators.length, ...world.validators.map((_, i) => i + 1)),
+      '0x39b80c00': () => hex(world.epoch * 14400, 0),
+      '0xb5d89627': () => hex(0, 0, 0, 10n ** 21n, 1, 1, 0xabc),
+      '0xe261641a': () => hex(world.validators[args[1] - 1].offline),
+    };
+    return { id, result: results[selector]() };
+  };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      let reply;
+      if (req.url === '/names') reply = { stakers: [{ id: 2, stakerInfo: { name: 'Node Two' } }] };
+      else if (req.url.startsWith('/botTEST:TOKEN/')) {
+        if (world.telegramError) reply = world.telegramError;
+        else {
+          world.sent.push(JSON.parse(body));
+          reply = { ok: true };
+        }
+      } else {
+        const json = JSON.parse(body);
+        reply = Array.isArray(json) ? json.map(answer) : answer(json);
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const dir = mkdtempSync(join(tmpdir(), 'vab-'));
+  t.after(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const stateFile = join(dir, 'state.json');
+  const env = {
+    ...process.env,
+    RPC_URL: base,
+    NAMES_URL: `${base}/names`,
+    TELEGRAM_API_BASE: base,
+    TELEGRAM_BOT_TOKEN: 'TEST:TOKEN',
+    TELEGRAM_BOT_TOKEN_FILE: '',
+    STATE_FILE: stateFile,
+  };
+  const once = async (...flags) => {
+    try {
+      const { stdout } = await run(process.execPath, [bot, '--once', ...flags], { env });
+      return { code: 0, stdout };
+    } catch (error) {
+      return { code: error.code, stdout: error.stdout };
+    }
+  };
+  return { world, once, stateFile };
+}
+
+test('posts into topic 23, once, and saves state', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  assert.equal((await once()).code, 0);
+  assert.equal(world.sent.length, 1);
+  assert.equal(world.sent[0].chat_id, '@VinuChain');
+  assert.equal(world.sent[0].message_thread_id, 23);
+  assert.match(world.sent[0].text, /Validator Down[\s\S]*<b>2<\/b>[\s\S]*Node Two[\s\S]*2h 0m/);
+  assert.ok(existsSync(stateFile));
+  await once();
+  assert.equal(world.sent.length, 1);
+});
+
+test('a failed send is retried on the next run and never logs the token', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  world.telegramError = { ok: false, error_code: 403, description: 'no rights for TEST:TOKEN' };
+  const failed = await once();
+  assert.equal(failed.code, 1);
+  assert.match(failed.stdout, /Telegram 403/);
+  assert.doesNotMatch(failed.stdout, /TEST:TOKEN/);
+  assert.ok(!existsSync(stateFile));
+  world.telegramError = null;
+  await once();
+  assert.equal(world.sent.length, 1);
+});
+
+test('a failed chain read sends nothing and keeps the state', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  await once();
+  const before = readFileSync(stateFile, 'utf8');
+  Object.assign(world, { epoch: 101, rpcFail: true });
+  world.validators[1].offline = 0;
+  assert.equal((await once()).code, 1);
+  assert.equal(world.sent.length, 1);
+  assert.equal(readFileSync(stateFile, 'utf8'), before);
+});
+
+test('a damaged state file stops the bot instead of resetting it', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  writeFileSync(stateFile, '{not json');
+  assert.equal((await once()).code, 1);
+  assert.equal(world.sent.length, 0);
+});
+
+test('dry run sends nothing and saves nothing', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  const result = await once('--dry-run');
+  assert.match(result.stdout, /Validator Down/);
+  assert.equal(world.sent.length, 0);
+  assert.ok(!existsSync(stateFile));
+});
