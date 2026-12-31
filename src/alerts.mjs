@@ -129,7 +129,7 @@ const TELEGRAM_LINK = new RegExp(
 /** Telegram features and bots. */
 const NOT_A_PERSON = /^(share|joinchat|addstickers|addlist|addemoji|proxy|socks|invoice|boost|giftcode)$|bot$/i;
 /** Looks like this group or its staff. Matched without underscores; no pattern catches every lookalike. */
-const LOOKS_LIKE_STAFF = /admin|support|helpdesk|official|team|moderator|mod$|foundation|telegram|vinuchain|vinunews/i;
+const LOOKS_LIKE_STAFF = /admin|support|help|staff|official|team|moderator|mods?$|foundation|telegram|vinuchain|vinunews/i;
 
 /** The Telegram username a validator published as its contact or website, if it did. */
 export function telegramHandle({ contact, website } = {}) {
