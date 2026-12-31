@@ -22,6 +22,7 @@ async function harness(t) {
     telegramError: null,
     failAfter: Infinity,
     rpcFail: false,
+    rpcHang: false,
     block: 16,
     nameRecords: new Set([2]),
     nameFailures: 0,
@@ -52,6 +53,7 @@ async function harness(t) {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      if (world.rpcHang) return; // accepted, never answered
       let reply;
       if (req.url === '/names') {
         if (world.nameFailures-- > 0) res.statusCode = 502;
@@ -76,6 +78,7 @@ async function harness(t) {
   const dir = mkdtempSync(join(tmpdir(), 'vab-'));
   t.after(() => {
     server.close();
+    server.closeAllConnections();
     rmSync(dir, { recursive: true, force: true });
   });
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -289,4 +292,48 @@ test('the loop hands over early once main has moved on', noBash, async (t) => {
   assert.equal(result.code, 0, result.stdout);
   assert.equal(checks(result.stdout), 1);
   assert.ok(finished());
+});
+
+test('the loop stays on while main is where the run started', noBash, async (t) => {
+  const { loop, checks, git, remote, state } = await loopHarness(t);
+  git('-C', state, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'main');
+  git('-C', state, 'push', '--quiet', remote, 'HEAD:refs/heads/main');
+  const result = await loop({ GITHUB_SHA: git('-C', state, 'rev-parse', 'HEAD') });
+  assert.equal(result.code, 0, result.stdout);
+  assert.ok(checks(result.stdout) >= 2, result.stdout);
+});
+
+test('a dropped message marks the run as failed even though later checks pass', noBash, async (t) => {
+  const { world, loop, finished, checks } = await loopHarness(t);
+  world.telegramError = { ok: false, error_code: 400, description: "Bad Request: can't parse entities" };
+  const result = await loop();
+  assert.ok(checks(result.stdout) >= 2, result.stdout);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /::error::/);
+  assert.ok(finished());
+});
+
+test('a check that hangs is cut off and counts as failed', noBash, async (t) => {
+  const { world, loop, finished } = await loopHarness(t);
+  world.rpcHang = true;
+  const started = Date.now();
+  const result = await loop({ STEP_SECONDS: '2', INTERVAL_SECONDS: '0', LOOP_SECONDS: '0' });
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /::warning::/);
+  assert.ok(Date.now() - started < 15_000, 'the request alone would take 20 s to give up');
+  assert.ok(finished());
+});
+
+test('retry.sh tries a failing command again', noBash, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'vab-retry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const count = join(dir, 'count').replaceAll('\\', '/');
+  const script = fileURLToPath(new URL('../.github/retry.sh', import.meta.url)).replaceAll('\\', '/');
+  const flaky = (succeedOn) => ['bash', '-c', `echo x >> '${count}'; [ $(wc -l < '${count}') -ge ${succeedOn} ]`];
+  const env = { ...process.env, RETRY_WAITS: '0 0' };
+  await run('bash', [script, ...flaky(3)], { env });
+  assert.equal(readFileSync(count, 'utf8').split('x').length - 1, 3);
+  rmSync(count);
+  await assert.rejects(run('bash', [script, ...flaky(4)], { env }));
+  assert.equal(readFileSync(count, 'utf8').split('x').length - 1, 3);
 });

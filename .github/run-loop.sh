@@ -7,17 +7,24 @@ repo=$(pwd)
 state_dir=$(dirname "$STATE_FILE")
 interval=${INTERVAL_SECONDS:-600}
 length=${LOOP_SECONDS:-19800} # 5.5 hours; GitHub ends a job after 6
+limit=${STEP_SECONDS:-300}   # a step that hangs would otherwise hold the loop for hours
 
-save() { (cd "$state_dir" && bash "$repo/.github/save-state.sh"); }
+bot() { timeout -k 10 "$limit" node bot.mjs --once "$@"; }
+save() { (cd "$state_dir" && timeout -k 10 "$limit" bash "$repo/.github/save-state.sh"); }
 
 # Messages are saved before they are posted. If the save is refused, nothing goes
 # out, so nothing can repeat.
 check_once() {
   local failed=0
-  node bot.mjs --once --queue || failed=1
+  bot --queue || failed=1
   # Also after a failed check, so that messages left over from earlier still go out.
   save || return 1
-  node bot.mjs --once --send || failed=1
+  # A dropped or late alert keeps this run marked as failed, even if later checks pass.
+  if ! bot --send; then
+    failed=1
+    unsent=1
+    echo "::error::A send to Telegram failed or a message was dropped; see the log above."
+  fi
   save || failed=1 # what did arrive must be remembered
   return "$failed"
 }
@@ -26,14 +33,20 @@ check_once() {
 main_moved() {
   [ -n "${GITHUB_SHA:-}" ] || return 1
   local head
-  head=$(git -C "$state_dir" ls-remote origin refs/heads/main | cut -f1)
+  head=$(timeout -k 10 60 git -C "$state_dir" ls-remote origin refs/heads/main | cut -f1)
   [ -n "$head" ] && [ "$head" != "$GITHUB_SHA" ]
 }
 
 failures=0
+unsent=0
 started=$SECONDS
 while true; do
-  if check_once; then failures=0; else failures=$((failures + 1)); fi
+  if check_once; then
+    failures=0
+  else
+    failures=$((failures + 1))
+    echo "::warning::A check failed; see the log above."
+  fi
   # A fresh machine may do better than this one.
   [ "$failures" -ge 6 ] && break
   [ $((SECONDS - started + interval)) -gt "$length" ] && break
@@ -42,4 +55,5 @@ while true; do
 done
 
 echo "finished=true" >> "${GITHUB_OUTPUT:-/dev/null}"
-[ "$failures" -eq 0 ] # a run that ends on a failure shows as failed
+# The run shows as failed if it ends on a failed check or an alert did not go out.
+[ "$failures" -eq 0 ] && [ "$unsent" -eq 0 ]

@@ -30,8 +30,8 @@ is removed, and a warning once 20% or more of the stake is offline.
 
 The chain records offline time only when an epoch is sealed, about every 4 hours.
 A down alert can arrive about 4.5 hours after the outage began, and a back-online
-alert about 4 hours late. An outage that
-starts and ends between two seals is never reported.
+alert about 4 hours late, while the chain of runs described below is unbroken. An
+outage that starts and ends between two seals is never reported.
 
 If a third of the stake goes offline the chain stops and seals no more epochs. The
 stopped-chain alert covers that. It also fires if only the public RPC node is stuck,
@@ -53,8 +53,10 @@ message is retried until Telegram accepts it, unless Telegram says its text can 
 be accepted: then it is logged and dropped. A message is posted twice if Telegram
 accepts it but the reply is lost, or if the save after sending fails.
 
-A run shows as failed in the Actions tab if its last check failed; after six failed
-checks in a row it ends early and hands over to a new one. A run picks up a change to
+A run shows as failed in the Actions tab if its last check failed, or if a send to
+Telegram failed or a message was dropped at any point in it; other failed checks show
+as warnings. After six failed checks in a row a run ends early and hands over to a new
+one. A run picks up a change to
 `main` within one check by ending and starting the next. GitHub disables schedules in
 public repositories after 60 days without repository activity, so if the topic goes
 quiet, check that the workflow is still enabled and has a run in progress.
@@ -62,7 +64,8 @@ quiet, check that the workflow is still enabled and has a run in progress.
 - The token is the repository secret `TELEGRAM_BOT_TOKEN`.
 - Actions → Validator alerts → Run workflow does a dry run by default. With dry run
   off it starts the chain, if it is not already going.
-- To stop the alerts, disable that workflow and cancel its run in progress.
+- To stop the alerts, disable that workflow first and then cancel its pending run and
+  the one in progress. Disabling alone does not stop runs that already exist.
 
 ## Run it elsewhere
 
