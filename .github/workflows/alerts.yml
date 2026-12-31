@@ -103,33 +103,21 @@ jobs:
     needs: [check, handover]
     if: ${{ !cancelled() && !inputs.dry_run && (needs.check.result != 'success' || needs.handover.result != 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - id: checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # No checkout: a fault there must not cost the report. The script comes over the API.
       - name: Open or update the failure issue
         env:
+          GH_TOKEN: ${{ github.token }}
           ASSIGNEE: ${{ vars.ALERT_ASSIGNEE }}
           UNSENT: ${{ needs.check.outputs.unsent }}
-        run: bash .github/retry.sh bash .github/report-failure.sh
-      - name: Report without the script
-        if: ${{ failure() && steps.checkout.outcome == 'failure' }}
-        env:
-          ASSIGNEE: ${{ vars.ALERT_ASSIGNEE }}
         run: |
-          title='Validator alerts: a run failed'
           report() {
-            open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json title,author \
-              --jq "map(select(.title == \"$title\" and .author.login == \"app/github-actions\")) | length") || return 1
-            [ "$open" = 0 ] || return 0
-            url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
-              --body "A run failed and its report could not load: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID") || return 1
-            [ -z "$ASSIGNEE" ] || gh issue edit "$url" --add-assignee "$ASSIGNEE" || true
+            timeout -k 10 60 gh api "repos/$GITHUB_REPOSITORY/contents/.github/report-failure.sh?ref=$GITHUB_SHA" \
+              -H 'Accept: application/vnd.github.raw' > report.sh && timeout -k 10 120 bash report.sh
           }
           for wait in 5 15 30 60; do
             report && exit 0
