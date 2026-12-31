@@ -15,9 +15,22 @@ const word = (n) => BigInt(n).toString(16).padStart(64, '0');
 const hex = (...values) => `0x${values.map(word).join('')}`;
 
 async function harness(t) {
-  const world = { epoch: 100, validators: [{ offline: 0 }, { offline: 7200 }], sent: [], telegramError: null, rpcFail: false };
+  const world = {
+    epoch: 100,
+    validators: [{ offline: 0 }, { offline: 7200 }],
+    sent: [],
+    telegramError: null,
+    failAfter: Infinity,
+    rpcFail: false,
+    block: 16,
+    nameRecords: new Set([2]),
+    names: [{ id: 2, stakerInfo: { name: 'Node Two' } }],
+  };
   const answer = ({ method, params, id }) => {
-    if (method === 'eth_blockNumber') return { id, result: '0x10' };
+    if (method === 'eth_getBlockByNumber') {
+      const now = Math.floor(Date.now() / 1000);
+      return { id, result: { number: `0x${world.block.toString(16)}`, timestamp: `0x${now.toString(16)}` } };
+    }
     const data = params[0].data;
     const selector = data.slice(0, 10);
     const args = (data.slice(10).match(/.{64}/g) ?? []).map((w) => Number(BigInt(`0x${w}`)));
@@ -30,6 +43,7 @@ async function harness(t) {
       '0x39b80c00': () => hex(world.epoch * 14400, 0),
       '0xb5d89627': () => hex(0, 0, 0, 10n ** 21n, 1, 1, 0xabc),
       '0xe261641a': () => hex(world.validators[args[1] - 1].offline),
+      '0x1a3cd59a': () => (world.nameRecords.has(args[0]) ? hex(32, 1, 0x61n << 248n) : hex(32, 0)),
     };
     return { id, result: results[selector]() };
   };
@@ -38,9 +52,10 @@ async function harness(t) {
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       let reply;
-      if (req.url === '/names') reply = { stakers: [{ id: 2, stakerInfo: { name: 'Node Two' } }] };
+      if (req.url === '/names') reply = { stakers: world.names };
       else if (req.url.startsWith('/botTEST:TOKEN/')) {
         if (world.telegramError) reply = world.telegramError;
+        else if (world.sent.length >= world.failAfter) reply = { ok: false, error_code: 500, description: 'down' };
         else {
           world.sent.push(JSON.parse(body));
           reply = { ok: true };
@@ -100,17 +115,45 @@ test('a failed send is retried on the next run and never logs the token', async 
   assert.equal(failed.code, 1);
   assert.match(failed.stdout, /Telegram 403/);
   assert.doesNotMatch(failed.stdout, /TEST:TOKEN/);
-  assert.ok(!existsSync(stateFile));
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).pending.length, 1);
   world.telegramError = null;
   await once();
+  await once();
   assert.equal(world.sent.length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).pending, []);
+});
+
+test('a failure part way through never repeats what already arrived', async (t) => {
+  const { world, once } = await harness(t);
+  world.validators = Array.from({ length: 40 }, () => ({ offline: 7200 }));
+  world.failAfter = 1;
+  for (let i = 0; i < 3; i += 1) assert.equal((await once()).code, 1);
+  assert.equal(world.sent.length, 1);
+  world.failAfter = Infinity;
+  assert.equal((await once()).code, 0);
+  const ids = world.sent.flatMap((m) => m.text.match(/Validator ID: <b>\d+/g));
+  assert.ok(world.sent.length > 1);
+  assert.equal(ids.length, 40);
+  assert.equal(new Set(ids).size, 40);
+});
+
+test('says anonymous only when no name record exists', async (t) => {
+  const { world, once } = await harness(t);
+  world.names = [];
+  await once();
+  assert.doesNotMatch(world.sent[0].text, /Name:/);
+  Object.assign(world, { epoch: 101, block: 17 });
+  world.nameRecords = new Set();
+  world.validators[0].offline = 7200;
+  await once();
+  assert.match(world.sent[1].text, /Name: <code>anonymous<\/code>/);
 });
 
 test('a failed chain read sends nothing and keeps the state', async (t) => {
   const { world, once, stateFile } = await harness(t);
   await once();
   const before = readFileSync(stateFile, 'utf8');
-  Object.assign(world, { epoch: 101, rpcFail: true });
+  Object.assign(world, { epoch: 101, block: 17, rpcFail: true });
   world.validators[1].offline = 0;
   assert.equal((await once()).code, 1);
   assert.equal(world.sent.length, 1);

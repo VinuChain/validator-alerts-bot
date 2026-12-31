@@ -24,7 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
       - name: Load saved state
+        id: load
         run: |
           # Never post what could not be remembered, or it would repeat every run.
           git push --quiet --dry-run origin HEAD:refs/heads/write-check
@@ -47,6 +52,8 @@ jobs:
         run: node bot.mjs --once $DRY_RUN_FLAG
 
       - name: Save state
+        # Also after a failed send: what did arrive must be remembered.
+        if: always() && steps.load.outcome == 'success'
         working-directory: ../state
         run: |
           [ -f state.json ] || exit 0
@@ -55,4 +62,8 @@ jobs:
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit --quiet -m "state: $(date -u +%FT%TZ)"
+          for wait in 5 15 30 60; do
+            git push --quiet origin HEAD:refs/heads/state && exit 0
+            sleep "$wait"
+          done
           git push --quiet origin HEAD:refs/heads/state

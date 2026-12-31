@@ -3,10 +3,11 @@ import test from 'node:test';
 import { evaluate, formatDuration, renderMessages } from '../src/alerts.mjs';
 
 const VC = 10n ** 18n;
-const rules = { offlineThresholdSeconds: 1800, reminderSeconds: 86_400 };
+const rules = { offlineThresholdSeconds: 1800, reminderSeconds: 86_400, stallSeconds: 1800 };
 const validator = (id, extra = {}) => ({
   id,
   status: 0,
+  deactivatedEpoch: 0,
   stake: 100n * VC,
   createdEpoch: 1,
   address: `0x${String(id).padStart(40, '0')}`,
@@ -15,6 +16,9 @@ const validator = (id, extra = {}) => ({
   ...extra,
 });
 const chain = (epoch, validators, extra = {}) => ({
+  block: epoch * 100,
+  blockTime: epoch * 14_400,
+  now: epoch * 14_400,
   epoch,
   epochEndTime: epoch * 14_400,
   lastValidatorId: Math.max(...validators.map((v) => v.id)),
@@ -46,14 +50,32 @@ test('down once, reminder after a day, then recovered', () => {
   assert.deepEqual(types(step(back.state, chain(11, [validator(1)]))), []);
 });
 
-test('the same or an older epoch changes nothing about who is offline', () => {
+test('a node that is behind is refused, so nothing is announced twice', () => {
   const down = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })])).state;
-  for (const epoch of [5, 4]) {
-    const result = step(down, chain(epoch, [validator(1)]));
-    assert.deepEqual(types(result), []);
-    assert.equal(result.state.lastEpoch, 5);
-    assert.ok(result.state.down[1]);
-  }
+  assert.throws(() => step(down, chain(5, [validator(1)], { block: 499 })), /RPC is behind/);
+});
+
+test('a poll with nothing new returns the same state', () => {
+  const state = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })])).state;
+  const again = step(state, chain(5, [validator(1)], { block: 900 }));
+  assert.equal(again.state, state);
+  assert.deepEqual(again.events, []);
+});
+
+test('back online needs a reading of zero', () => {
+  const down = step(null, chain(5, [validator(1, { offlineSeconds: 40_000 })])).state;
+  const blip = step(down, chain(6, [validator(1, { offlineSeconds: 1500 })]));
+  assert.deepEqual(types(blip), []);
+  const back = step(blip.state, chain(7, [validator(1)]));
+  assert.deepEqual(types(back), ['recovered:1']);
+  assert.equal(back.events[0].wasOfflineSeconds, 40_000);
+  // still offline after the short reading: it is a new outage
+  assert.deepEqual(types(step(blip.state, chain(7, [validator(1, { offlineSeconds: 15_900 })]))), ['down:1']);
+});
+
+test('offline time that fell is a new outage', () => {
+  const down = step(null, chain(5, [validator(1, { offlineSeconds: 90_000 })])).state;
+  assert.deepEqual(types(step(down, chain(6, [validator(1, { offlineSeconds: 7000 })]))), ['down:1']);
 });
 
 test('short downtime under the threshold is not reported', () => {
@@ -65,19 +87,58 @@ test('a new validator is announced once, even between epochs', () => {
   const added = step(state, chain(5, [validator(1), validator(2, { inSet: false })]));
   assert.deepEqual(types(added), ['new:2']);
   assert.deepEqual(types(step(added.state, chain(6, [validator(1), validator(2)]))), []);
-  // a lagging node that does not know validator 2 yet must not make it "new" again
-  const lagging = step(added.state, chain(6, [validator(1)])).state;
-  assert.deepEqual(types(step(lagging, chain(7, [validator(1), validator(2)]))), []);
 });
 
-test('deactivation is announced once and replaces offline tracking', () => {
-  const state = step(null, chain(5, [validator(1), validator(2, { offlineSeconds: 4000 })])).state;
-  const gone = step(state, chain(6, [validator(1), validator(2, { status: 8, inSet: false })]));
-  assert.deepEqual(types(gone), ['deactivated:2']);
-  assert.deepEqual(gone.state.down, {});
-  // a lagging node still showing status 0 must not arm the alert again
-  const lagging = step(gone.state, chain(6, [validator(1), validator(2)])).state;
-  assert.deepEqual(types(step(lagging, chain(7, [validator(1), validator(2, { status: 8, inSet: false })]))), []);
+test('removal, a worse status, reactivation and a second removal are each announced', () => {
+  const gone = (status) => validator(2, { status, inSet: false, deactivatedEpoch: 6 });
+  let state = step(null, chain(5, [validator(1), validator(2, { offlineSeconds: 4000 })])).state;
+  const seen = [];
+  const poll = (epoch, second) => {
+    const result = step(state, chain(epoch, [validator(1), second]));
+    seen.push(...types(result));
+    state = result.state;
+    return result;
+  };
+  const removed = poll(6, gone(8));
+  assert.deepEqual(state.down, {});
+  assert.match(renderMessages(removed.events, new Map(), 'https://x')[0], /offline too long\nEpoch: 6/);
+  poll(7, gone(8));
+  assert.match(renderMessages(poll(8, gone(128)).events, new Map(), 'https://x')[0], /double signing/);
+  poll(9, validator(2));
+  poll(10, validator(2, { offlineSeconds: 4000 }));
+  poll(11, gone(8));
+  assert.deepEqual(seen, ['deactivated:2', 'deactivated:2', 'reactivated:2', 'down:2', 'deactivated:2']);
+});
+
+test('a validator already removed at first run can still be reactivated', () => {
+  const state = step(null, chain(5, [validator(1), validator(2, { status: 8, inSet: false })])).state;
+  assert.deepEqual(types(step(state, chain(5, [validator(1), validator(2, { inSet: false })], { block: 501 }))), ['reactivated:2']);
+});
+
+test('a chain that stops is reported once, and again when it restarts', () => {
+  const at = (age) => chain(5, [validator(1)], { now: 72_000 + age });
+  let result = step(null, at(1799));
+  assert.deepEqual(result.events, []);
+  result = step(result.state, at(1800));
+  assert.deepEqual(result.events.map((e) => e.type), ['chainStalled']);
+  assert.match(renderMessages(result.events, new Map(), 'https://x')[0], /No new block for 30m/);
+  assert.deepEqual(step(result.state, at(4000)).events, []);
+  const resumed = step(result.state, chain(5, [validator(1)], { block: 501, blockTime: 79_200, now: 79_200 }));
+  assert.deepEqual(resumed.events, [{ type: 'chainResumed', seconds: 7200 }]);
+});
+
+test('a removed validator does not count towards the offline stake', () => {
+  const { events } = step(null, chain(5, [
+    validator(1, { stake: 700n * VC }),
+    validator(2, { stake: 200n * VC, status: 8 }),
+    validator(3, { stake: 100n * VC, offlineSeconds: 4000 }),
+  ]));
+  assert.equal(events[0].offlineStakePercent, 12.5);
+});
+
+test('time left counts from now, not from the seal', () => {
+  const { events } = step(null, chain(5, [validator(1, { offlineSeconds: 86_400 })], { now: 72_000 + 7200, blockTime: 79_200 }));
+  assert.match(renderMessages(events, new Map(), 'https://x')[0], /: 3d 22h left/);
 });
 
 test('the stake warning appears at 20% offline', () => {
@@ -95,8 +156,8 @@ test('names are escaped, shortened and never linkable', () => {
   const name = text.split('\n').find((line) => line.startsWith('Name:'));
   assert.match(name, /^Name: <code>&lt;a href="x"&gt;claim-vc\.com&lt;\/a&gt; @admin z+<\/code>$/);
   assert.ok(name.length < 130);
-  assert.match(renderMessages(events, new Map(), 'https://x')[0], /Name: <code>anonymous<\/code>/);
-  assert.doesNotMatch(renderMessages(events, null, 'https://x')[0], /Name:/);
+  assert.match(renderMessages(events, new Map([[1, '']]), 'https://x')[0], /Name: <code>anonymous<\/code>/);
+  assert.doesNotMatch(renderMessages(events, new Map(), 'https://x')[0], /Name:/);
 });
 
 test('many events are split under the Telegram limit without losing any', () => {

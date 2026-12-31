@@ -7,77 +7,98 @@ const STAKE_WARNING_PERCENT = 20;
 const MESSAGE_LIMIT = 4000;
 
 /**
- * @returns {{ events: object[], state: object }} `state` is what to save once every event is sent.
- * With no previous state this takes a baseline: only validators that are offline now are reported.
+ * @returns {{ events: object[], state: object }} `state` is `previous` itself when nothing changed.
+ * With no previous state this takes a baseline: only what is wrong now is reported.
  */
-export function evaluate(previous, chain, { offlineThresholdSeconds, reminderSeconds }) {
+export function evaluate(previous, chain, { offlineThresholdSeconds, reminderSeconds, stallSeconds }) {
+  // A node that is behind would undo what has been reported, then report it all again.
+  if (previous && chain.block < previous.lastBlock) {
+    throw new Error(`RPC is behind: block ${chain.block} is older than ${previous.lastBlock}`);
+  }
   const events = [];
-  const statuses = { ...previous?.statuses };
+  const statuses = {};
   const down = { ...previous?.down };
-  const lastValidatorId = Math.max(previous?.lastValidatorId ?? 0, chain.lastValidatorId);
-  // Offline figures only change when an epoch is sealed. A lagging RPC node can also
-  // answer with an older epoch, which must not be read as a recovery.
-  const newEpoch = chain.epoch > (previous?.lastEpoch ?? 0);
+  let stalled = previous?.stalled;
 
-  const inSet = chain.validators.filter((v) => v.inSet);
-  const totalStake = inSet.reduce((sum, v) => sum + v.stake, 0n);
-  const offlineStake = inSet
+  // A chain with a third of its stake offline seals no epoch, so watch its blocks as well.
+  const blockAge = chain.now - chain.blockTime;
+  if (blockAge >= stallSeconds && !stalled) {
+    events.push({ type: 'chainStalled', seconds: blockAge });
+    stalled = { since: chain.blockTime };
+  } else if (blockAge < stallSeconds && stalled) {
+    events.push({ type: 'chainResumed', seconds: chain.blockTime - stalled.since });
+    stalled = undefined;
+  }
+
+  // Offline figures only change when an epoch is sealed.
+  const newEpoch = chain.epoch > (previous?.lastEpoch ?? 0);
+  // A removed validator stays in the sealed set, but no longer counts towards consensus.
+  const active = chain.validators.filter((v) => v.inSet && v.status === 0);
+  const totalStake = active.reduce((sum, v) => sum + v.stake, 0n);
+  const offlineStake = active
     .filter((v) => v.offlineSeconds >= offlineThresholdSeconds)
     .reduce((sum, v) => sum + v.stake, 0n);
   const percent = (stake) => (totalStake ? Number((stake * 100_000n) / totalStake) / 1000 : 0);
   const context = {
     epoch: chain.epoch,
     deactivateAfterSeconds: chain.deactivateAfterSeconds,
+    secondsSinceSeal: Math.max(0, chain.now - chain.epochEndTime),
     offlineStakePercent: percent(offlineStake),
   };
 
   for (const v of chain.validators) {
-    const isNew = previous && v.id > previous.lastValidatorId && v.createdEpoch > 0;
-    if (isNew) events.push({ type: 'new', validator: v, ...context });
-
-    // SFC status bits are only ever set, so keep what was seen before.
-    const before = statuses[v.id] ?? 0;
-    statuses[v.id] = before | v.status;
-    if (previous && v.status !== 0 && before === 0) {
-      events.push({ type: 'deactivated', validator: v, ...context });
+    if (previous && v.id > previous.lastValidatorId && v.createdEpoch > 0) {
+      events.push({ type: 'new', validator: v, ...context });
     }
-    if (statuses[v.id] !== 0) {
+
+    const before = previous?.statuses[v.id] ?? 0;
+    statuses[v.id] = v.status;
+    // The status only rises while a validator is removed, and returns to 0 when it is reactivated.
+    if (previous && v.status > before) events.push({ type: 'deactivated', validator: v, ...context });
+    if (before !== 0 && v.status === 0) events.push({ type: 'reactivated', validator: v, ...context });
+    if (v.status !== 0) {
       delete down[v.id];
       continue;
     }
 
     if (!newEpoch) continue;
     const tracked = down[v.id];
-    const isOffline = v.inSet && v.offlineSeconds >= offlineThresholdSeconds;
-    const stakePercent = percent(v.stake);
-
-    if (isOffline) {
-      const due = !tracked || chain.epochEndTime - tracked.lastAlertAt >= reminderSeconds;
+    if (!v.inSet) {
+      delete down[v.id];
+    } else if (v.offlineSeconds >= offlineThresholdSeconds) {
+      // Offline time that fell, or passed through a short reading, means it came back and dropped again.
+      const again =
+        !tracked || v.offlineSeconds < tracked.offlineSeconds || tracked.offlineSeconds < offlineThresholdSeconds;
+      const due = again || chain.epochEndTime - tracked.lastAlertAt >= reminderSeconds;
       if (due) {
-        events.push({ type: tracked ? 'stillDown' : 'down', validator: v, stakePercent, ...context });
+        const type = again ? 'down' : 'stillDown';
+        events.push({ type, validator: v, stakePercent: percent(v.stake), ...context });
       }
       down[v.id] = {
         lastAlertAt: due ? chain.epochEndTime : tracked.lastAlertAt,
         offlineSeconds: v.offlineSeconds,
+        reportedSeconds: v.offlineSeconds,
       };
-    } else if (tracked) {
-      if (v.inSet) {
-        events.push({ type: 'recovered', validator: v, wasOfflineSeconds: tracked.offlineSeconds, ...context });
-      }
+    } else if (tracked && v.offlineSeconds === 0) {
+      events.push({ type: 'recovered', validator: v, wasOfflineSeconds: tracked.reportedSeconds, ...context });
       delete down[v.id];
+    } else if (tracked) {
+      down[v.id] = { ...tracked, offlineSeconds: v.offlineSeconds };
     }
   }
 
-  return {
-    events,
-    state: {
-      version: 1,
-      lastValidatorId,
-      lastEpoch: Math.max(previous?.lastEpoch ?? 0, chain.epoch),
-      statuses,
-      down,
-    },
+  const state = {
+    version: 1,
+    lastValidatorId: chain.lastValidatorId,
+    lastEpoch: Math.max(previous?.lastEpoch ?? 0, chain.epoch),
+    statuses,
+    down,
+    ...(stalled ? { stalled } : {}),
   };
+  // lastBlock moves only with a real change, so an idle poll saves nothing.
+  const { lastBlock, ...unchanged } = previous ?? {};
+  if (previous && JSON.stringify(state) === JSON.stringify(unchanged)) return { events, state: previous };
+  return { events, state: { ...state, lastBlock: chain.block } };
 }
 
 const escapeHtml = (text) =>
@@ -96,16 +117,25 @@ const formatStake = (wei) => `${(wei / 10n ** 18n).toLocaleString('en-US')} VC`;
 
 /** Names are chosen by validators, so keep them short and inside <code>, which Telegram never links. */
 function nameLine(names, id) {
-  if (!names) return null; // the name service did not answer: better no line than a wrong one
-  const name = (names.get(id) ?? '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  if (!names.has(id)) return null; // it has a name record that could not be read: no line beats a wrong one
+  const name = names.get(id).replace(/\s+/g, ' ').trim().slice(0, 64);
   return `Name: <code>${escapeHtml(name || 'anonymous')}</code>`;
 }
 
 function renderEvent(event, names, explorerUrl) {
   const { validator: v, type } = event;
+  if (type === 'chainStalled') {
+    return [
+      '🚨 <b>VinuChain may have stopped</b>',
+      `No new block for ${formatDuration(event.seconds)}, as seen by the public RPC.`,
+    ].join('\n');
+  }
+  if (type === 'chainResumed') {
+    return ['🟢 <b>VinuChain blocks are back</b>', `New blocks again after about ${formatDuration(event.seconds)}.`].join('\n');
+  }
   const who = [`Validator ID: <b>${v.id}</b>`, nameLine(names, v.id)];
   const offline = () => {
-    const left = event.deactivateAfterSeconds - v.offlineSeconds;
+    const left = event.deactivateAfterSeconds - v.offlineSeconds - event.secondsSinceSeal;
     return [
       `Offline time: <b>${formatDuration(v.offlineSeconds)}</b>`,
       `Epoch: ${event.epoch}`,
@@ -129,6 +159,8 @@ function renderEvent(event, names, explorerUrl) {
       `Last reported offline time: ${formatDuration(event.wasOfflineSeconds)}`,
       `Epoch: ${event.epoch}`,
     ];
+  } else if (type === 'reactivated') {
+    lines = ['🔵 <b>Validator Reactivated</b>', ...who, `Stake: ${formatStake(v.stake)}`];
   } else if (type === 'deactivated') {
     const reason =
       v.status & DOUBLESIGN_BIT
@@ -138,7 +170,7 @@ function renderEvent(event, names, explorerUrl) {
           : v.status & WITHDRAWN_BIT
             ? 'stake withdrawn'
             : `status ${v.status}`;
-    lines = ['⚫ <b>Validator Deactivated</b>', ...who, `Reason: ${reason}`, `Epoch: ${event.epoch}`];
+    lines = ['⚫ <b>Validator Deactivated</b>', ...who, `Reason: ${reason}`, `Epoch: ${v.deactivatedEpoch || event.epoch}`];
   } else {
     lines = [
       '🆕 <b>New Validator</b>',

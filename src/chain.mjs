@@ -1,5 +1,7 @@
 // Read-only view of the SFC staking contract over JSON-RPC.
 export const SFC_ADDRESS = '0xfc00face00000000000000000000000000000000';
+/** Registry of the metadata URL each validator publishes its name in. */
+export const STAKER_INFO_ADDRESS = '0xb914a0b16111bab228ae6214e6e1fd4a5eae877c';
 
 const SELECTOR = {
   currentSealedEpoch: '0x7cacb1d6',
@@ -9,6 +11,7 @@ const SELECTOR = {
   getEpochSnapshot: '0x39b80c00',
   getEpochOfflineTime: '0xe261641a',
   offlinePenaltyThreshold: '0x2cedb097',
+  getInfo: '0x1a3cd59a',
 };
 
 const encode = (name, ...args) =>
@@ -35,14 +38,17 @@ export function createRpc(url, { timeoutMs = 20_000, batchSize = 50 } = {}) {
   }
 
   return {
-    async blockNumber() {
-      const reply = await post({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] });
-      if (typeof reply.result !== 'string') throw new Error(`RPC error: ${JSON.stringify(reply.error)}`);
-      return reply.result;
+    async latestBlock() {
+      const reply = await post({ jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: ['latest', false] });
+      const { number, timestamp } = reply.result ?? {};
+      if (typeof number !== 'string' || typeof timestamp !== 'string') {
+        throw new Error(`RPC error: ${JSON.stringify(reply.error ?? 'no latest block')}`);
+      }
+      return { tag: number, number: Number(number), timestamp: Number(timestamp) };
     },
 
     /** eth_call for every data string at one block. Any failed item fails the whole read. */
-    async calls(datas, block) {
+    async calls(datas, block, to = SFC_ADDRESS) {
       const out = [];
       for (let start = 0; start < datas.length; start += batchSize) {
         const chunk = datas.slice(start, start + batchSize);
@@ -51,7 +57,7 @@ export function createRpc(url, { timeoutMs = 20_000, batchSize = 50 } = {}) {
             jsonrpc: '2.0',
             id,
             method: 'eth_call',
-            params: [{ to: SFC_ADDRESS, data }, block],
+            params: [{ to, data }, block],
           })),
         );
         if (!Array.isArray(reply)) throw new Error(`RPC error: ${JSON.stringify(reply.error ?? reply)}`);
@@ -69,9 +75,16 @@ export function createRpc(url, { timeoutMs = 20_000, batchSize = 50 } = {}) {
   };
 }
 
+/** False only when the registry answers that the validator never set a name record. */
+export async function hasNameRecord(rpc, id) {
+  const [hex] = await rpc.calls([encode('getInfo', id)], 'latest', STAKER_INFO_ADDRESS);
+  return words(hex, 2)[1] !== 0n;
+}
+
 /** One consistent snapshot of the validators at the latest block. */
 export async function readChain(rpc) {
-  const block = await rpc.blockNumber();
+  const latest = await rpc.latestBlock();
+  const block = latest.tag;
   const [epochHex, lastHex, thresholdHex] = await rpc.calls(
     [encode('currentSealedEpoch'), encode('lastValidatorID'), encode('offlinePenaltyThreshold')],
     block,
@@ -103,11 +116,12 @@ export async function readChain(rpc) {
   const offline = new Map(inSet.map((id, i) => [id, Number(words(offlineHexes[i], 1)[0])]));
 
   const validators = ids.map((id, i) => {
-    const [status, , , stake, createdEpoch, , auth] = words(validatorHexes[i], 7);
+    const [status, , deactivatedEpoch, stake, createdEpoch, , auth] = words(validatorHexes[i], 7);
     return {
       id,
       status: Number(status),
       stake,
+      deactivatedEpoch: Number(deactivatedEpoch),
       createdEpoch: Number(createdEpoch),
       address: `0x${auth.toString(16).padStart(40, '0')}`,
       inSet: offline.has(id),
@@ -115,5 +129,14 @@ export async function readChain(rpc) {
     };
   });
 
-  return { epoch, epochEndTime, lastValidatorId, deactivateAfterSeconds, validators };
+  return {
+    block: latest.number,
+    blockTime: latest.timestamp,
+    now: Math.floor(Date.now() / 1000),
+    epoch,
+    epochEndTime,
+    lastValidatorId,
+    deactivateAfterSeconds,
+    validators,
+  };
 }

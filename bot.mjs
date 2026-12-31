@@ -2,7 +2,7 @@
 // VinuChain validator alerts for Telegram. Flags: --once (one poll), --dry-run (print, save nothing).
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { evaluate, renderMessages } from './src/alerts.mjs';
-import { createRpc, readChain } from './src/chain.mjs';
+import { createRpc, hasNameRecord, readChain } from './src/chain.mjs';
 import { createSender } from './src/telegram.mjs';
 
 const env = process.env;
@@ -26,6 +26,7 @@ const config = {
   rules: {
     offlineThresholdSeconds: number('OFFLINE_THRESHOLD_SECONDS', 1800),
     reminderSeconds: number('REMINDER_HOURS', 24) * 3600,
+    stallSeconds: number('STALL_MINUTES', 30) * 60,
   },
 };
 
@@ -41,24 +42,36 @@ const rpc = createRpc(config.rpcUrl);
 const send = createSender({ token, chatId: config.chatId, threadId: config.threadId, apiBase: env.TELEGRAM_API_BASE });
 const log = (message) => console.log(`${new Date().toISOString()} ${token ? message.replaceAll(token, '<token>') : message}`);
 
-/** A missing file is a first run. A damaged one stops the bot, so alerts are never silently reset. */
+/**
+ * The state file also holds the messages Telegram has not accepted yet. A missing file is a first
+ * run. A damaged one stops the bot, so alerts are never silently reset.
+ */
 function loadState() {
   let text;
   try {
     text = readFileSync(config.stateFile, 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT') return null;
+    if (error.code === 'ENOENT') return { state: null, pending: [] };
     throw error;
   }
-  const state = JSON.parse(text);
+  const { pending = [], ...state } = JSON.parse(text);
   if (state.version !== 1) throw new Error(`unknown state version in ${config.stateFile}`);
-  return state;
+  return { state, pending };
 }
 
-function saveState(state) {
-  const text = `${JSON.stringify(state, null, 2)}\n`;
+function saveState(state, pending) {
+  const text = `${JSON.stringify({ ...state, pending }, null, 2)}\n`;
   writeFileSync(`${config.stateFile}.tmp`, text);
   renameSync(`${config.stateFile}.tmp`, config.stateFile);
+}
+
+/** Sends in order and records each success, so a failure never repeats what already arrived. */
+async function deliver(state, pending) {
+  while (pending.length) {
+    await send(pending[0]);
+    pending.shift();
+    saveState(state, pending);
+  }
 }
 
 async function fetchNames() {
@@ -69,22 +82,39 @@ async function fetchNames() {
     return new Map(stakers.map((s) => [Number(s.id), String(s.stakerInfo?.name ?? '')]));
   } catch (error) {
     log(`validator names unavailable: ${error.message}`);
-    return null;
+    return new Map();
   }
 }
 
-async function poll() {
-  const previous = loadState();
-  const { events, state } = evaluate(previous, await readChain(rpc), config.rules);
-  if (events.length) {
-    for (const message of renderMessages(events, await fetchNames(), config.explorerUrl)) {
-      if (dryRun) console.log(`\n${message}\n`);
-      else await send(message);
+/** Names by validator id: '' means no name was ever set, a missing id means it could not be read. */
+async function namesFor(events) {
+  const ids = [...new Set(events.flatMap((e) => (e.validator ? [e.validator.id] : [])))];
+  if (!ids.length) return new Map();
+  const names = await fetchNames();
+  for (const id of ids.filter((i) => !names.has(i))) {
+    try {
+      if (!(await hasNameRecord(rpc, id))) names.set(id, '');
+    } catch (error) {
+      log(`name record of #${id} unavailable: ${error.message}`);
     }
-    log(`${dryRun ? 'would send' : 'sent'}: ${events.map((e) => `${e.type} #${e.validator.id}`).join(', ')}`);
   }
-  // Saved only after sending, so a failed send is retried on the next poll.
-  if (!dryRun && JSON.stringify(state) !== JSON.stringify(previous)) saveState(state);
+  return names;
+}
+
+async function poll() {
+  const { state: previous, pending } = loadState();
+  if (!dryRun) await deliver(previous, pending);
+  const { events, state } = evaluate(previous, await readChain(rpc), config.rules);
+  const messages = events.length ? renderMessages(events, await namesFor(events), config.explorerUrl) : [];
+  const summary = events.map((e) => (e.validator ? `${e.type} #${e.validator.id}` : e.type)).join(', ');
+  if (dryRun) {
+    for (const message of messages) console.log(`\n${message}\n`);
+    if (events.length) log(`would send: ${summary}`);
+  } else if (state !== previous) {
+    saveState(state, messages); // queued before sending, so nothing is lost if a send fails
+    await deliver(state, [...messages]);
+    if (events.length) log(`sent: ${summary}`);
+  }
   return state;
 }
 
