@@ -23,6 +23,8 @@ check_once() {
   if ! bot --send; then
     failed=1
     unsent=1
+    # Said at once, so that it is known even if this run never reaches its end.
+    echo "unsent=true" >> "${GITHUB_OUTPUT:-/dev/null}"
     echo "::error::A send to Telegram failed or a message was dropped; see the log above."
   fi
   save || failed=1 # what did arrive must be remembered
@@ -54,7 +56,11 @@ while true; do
   else
     failures=$((failures + 1))
     echo "::warning::A check failed; see the log above."
-    state_moved && break
+    if state_moved; then
+      echo "::notice::Someone else changed the state branch; handing over to a run that loads it."
+      failures=0 # nothing is wrong with this run
+      break
+    fi
   fi
   # A fresh machine may do better than this one.
   [ "$failures" -ge 6 ] && break

@@ -252,6 +252,7 @@ async function loopHarness(t) {
   };
   const saved = () => JSON.parse(git('-C', remote, 'show', 'state:state.json'));
   const finished = () => existsSync(output) && readFileSync(output, 'utf8').includes('finished=true');
+  const unsent = () => existsSync(output) && readFileSync(output, 'utf8').includes('unsent=true');
   const checks = (stdout) => stdout.match(/checked epoch/g)?.length ?? 0;
   // A commit on main, made from a repository of its own.
   const other = slash(join(dir, 'main'));
@@ -270,7 +271,7 @@ async function loopHarness(t) {
     };
     return { GITHUB_SHA, INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' };
   };
-  return { world, loop, saved, finished, checks, git, remote, state, dir, moveMain, endAfter };
+  return { world, loop, saved, finished, unsent, checks, git, remote, state, dir, moveMain, endAfter };
 }
 
 // Git Bash is needed on Windows; the workflow itself runs on Linux.
@@ -321,13 +322,14 @@ test('the loop stays on while main is where the run started', noBash, async (t) 
 });
 
 test('a dropped message marks the run as failed even though later checks pass', noBash, async (t) => {
-  const { world, loop, finished, checks, endAfter } = await loopHarness(t);
+  const { world, loop, finished, unsent, checks, endAfter } = await loopHarness(t);
   world.telegramError = { ok: false, error_code: 400, description: "Bad Request: can't parse entities" };
   const result = await loop(endAfter(2));
   assert.equal(checks(result.stdout), 2, result.stdout);
   assert.equal(result.code, 1);
   assert.match(result.stdout, /::error::/);
   assert.ok(finished());
+  assert.ok(unsent());
 });
 
 test('a check that hangs is cut off and counts as failed', noBash, async (t) => {
@@ -396,23 +398,24 @@ test('the loop hands over at once when someone else has changed the state', noBa
     git('-C', other, 'push', '--quiet', remote, 'HEAD:refs/heads/state');
   };
   const result = await loop({ INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' });
-  assert.equal(result.code, 1);
+  assert.equal(result.code, 0, result.stdout); // someone's edit is not a failure
+  assert.match(result.stdout, /::notice::/);
   assert.equal(world.blockReads, 1);
   assert.equal(world.sent.length, 0);
   assert.ok(finished());
 });
 
-test('a failed run opens one issue, then adds to it at most once a day', noBash, async (t) => {
+test('a failed run opens one issue, notes it at most daily, and always notes a lost alert', noBash, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'vab-gh-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const slash = (path) => path.replaceAll('\\', '/');
   const calls = slash(join(dir, 'calls'));
   // a stand-in for gh: records what it is asked and answers `issue list` with $FOUND
-  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env bash\necho "$*" >> '${calls}'\n[ "$2" != list ] || printf '%s' "$FOUND"\n`, { mode: 0o755 });
+  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env bash\necho "$*" >> '${calls}'\ncase "$*" in *nobody*) exit 1;; esac\n[ "$2" != list ] || printf '%s' "$FOUND"\n`, { mode: 0o755 });
   const script = slash(fileURLToPath(new URL('../.github/report-failure.sh', import.meta.url)));
-  const report = async (found, assignee = 'someone') => {
+  const report = async (found, assignee = 'someone', unsent = '') => {
     rmSync(calls, { force: true });
-    const env = { ...process.env, FOUND: found, ASSIGNEE: assignee, GITHUB_SERVER_URL: 'https://github.test', GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '7' };
+    const env = { ...process.env, FOUND: found, ASSIGNEE: assignee, UNSENT: unsent, GITHUB_SERVER_URL: 'https://github.test', GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '7' };
     await run('bash', ['-c', `PATH="$(cd '${slash(dir)}' && pwd):$PATH" bash '${script}'`], { env });
     return readFileSync(calls, 'utf8');
   };
@@ -420,4 +423,10 @@ test('a failed run opens one issue, then adds to it at most once a day', noBash,
   assert.doesNotMatch(await report('', ''), /--assignee/);
   assert.doesNotMatch(await report('12 3600'), /^issue (create|comment)/m);
   assert.match(await report('12 90000'), /^issue comment 12 /m);
+  assert.match(await report('12 3600', 'someone', 'true'), /^issue comment 12 .*did not reach Telegram/m);
+  // an assignee GitHub refuses (the stand-in refuses "nobody") still leaves an issue
+  const refused = await report('', 'nobody');
+  assert.equal(refused.match(/^issue create /gm).length, 2);
+  assert.match(refused, /^issue create --repo o\/r --title [^\n]*run failed --body /m);
+  assert.match(refused, /author\.login == "app\/github-actions"/);
 });

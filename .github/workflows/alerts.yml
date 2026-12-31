@@ -26,6 +26,7 @@ jobs:
       contents: write # saves what has been reported to the "state" branch
     outputs:
       finished: ${{ steps.loop.outputs.finished }}
+      unsent: ${{ steps.loop.outputs.unsent }}
     env:
       # Give up on a git transfer that has stopped moving, instead of waiting for ever.
       GIT_HTTP_LOW_SPEED_LIMIT: 1
@@ -101,14 +102,22 @@ jobs:
     needs: [check, handover]
     if: ${{ !cancelled() && !inputs.dry_run && (needs.check.result != 'success' || needs.handover.result != 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Open or update the failure issue
         env:
-          GH_TOKEN: ${{ github.token }}
           ASSIGNEE: ${{ vars.ALERT_ASSIGNEE }}
-        run: bash .github/report-failure.sh
+          UNSENT: ${{ needs.check.outputs.unsent }}
+        run: bash .github/retry.sh bash .github/report-failure.sh
+      - name: Report without the script
+        if: ${{ failure() && steps.checkout.outcome == 'failure' }}
+        run: >-
+          gh issue create --repo "$GITHUB_REPOSITORY" --title 'Validator alerts: a run failed'
+          --body "A run failed and its report could not load: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

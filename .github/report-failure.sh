@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 # Tells a person that a run failed: nobody is emailed about runs the bot started itself.
-# Opens one issue, then adds to it at most once a day until someone closes it.
+# Opens one issue. Until someone closes it, later failures are noted at most once a day,
+# except a lost or late alert (UNSENT=true), which is always noted.
 set -eu
 title='Validator alerts: a run failed'
 run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-# "number seconds-since-last-update" of the open issue, if there is one.
-found=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title,updatedAt \
-  --jq "map(select(.title == \"$title\")) | .[0] // empty | \"\(.number) \(now - (.updatedAt | fromdate) | floor)\"")
+# "number seconds-since-last-update" of the open issue, if there is one. Only an issue
+# this workflow opened counts: anyone can open one with the same title.
+found=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title,updatedAt,author \
+  --jq "map(select(.title == \"$title\" and .author.login == \"app/github-actions\")) | .[0] // empty | \"\(.number) \(now - (.updatedAt | fromdate) | floor)\"")
 
-if [ -z "$found" ]; then
-  gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" ${ASSIGNEE:+--assignee "$ASSIGNEE"} \
+create() {
+  gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" "$@" \
     --body "A run of the alerts workflow failed: $run
 
-Close this once it is fixed. While it is open, later failures are added at most once a day."
+Close this once it is fixed. While it is open, later failures are noted at most once a day,
+and a lost or late alert every time."
+}
+comment() { gh issue comment "${found% *}" --repo "$GITHUB_REPOSITORY" --body "$1: $run"; }
+
+if [ -z "$found" ]; then
+  # A wrong or departed assignee must not cost the report.
+  if [ -n "${ASSIGNEE:-}" ]; then create --assignee "$ASSIGNEE" || create; else create; fi
+elif [ "${UNSENT:-}" = true ]; then
+  comment "An alert was dropped or did not reach Telegram"
 elif [ "${found#* }" -ge 86400 ]; then
-  gh issue comment "${found% *}" --repo "$GITHUB_REPOSITORY" --body "Still failing: $run"
+  comment "Still failing"
 fi

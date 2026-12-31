@@ -56,12 +56,14 @@ accepts it but the reply is lost, or if the save after sending fails.
 A run shows as failed in the Actions tab if its last check failed, or if a send to
 Telegram failed or a message was dropped at any point in it; other failed checks show
 as warnings. A failed run also opens the issue "Validator alerts: a run failed",
-assigned to the repository variable `ALERT_ASSIGNEE`, and adds to it at most once a
-day until it is closed.
+assigned to the repository variable `ALERT_ASSIGNEE`. Until it is closed, later
+failures are noted on it at most once a day, except a dropped or unsent alert, which
+is noted every time.
 
-A run hands over early after six failed checks in a row, when someone else has pushed
-to `state`, or within one check of a change to `main`. A run that never reaches the end
-of its loop (it could not start, or timed out) is replaced after 10 minutes.
+A run hands over early after six failed checks in a row, or within one check of a
+change to `main`. It also does so, without counting as failed, when someone else has
+pushed to `state`. A run that never reaches the end of its loop (it could not start,
+or timed out) is replaced after 10 minutes.
 
 The `state` branch gains a commit at almost every check, about 50,000 small ones a
 year. GitHub disables scheduled workflows in public repositories after 60 days without
