@@ -126,16 +126,17 @@ const TELEGRAM_LINK = new RegExp(
   `^https?://(?:(?:www\\.)?(?:t|telegram)\\.me/${USERNAME}/?|${USERNAME}\\.t\\.me/?)(?:\\?[^#]*)?$`,
   'i',
 );
-/** Telegram features, bots, and handles that would pass for this group or its staff. */
-const NEVER_TAG =
-  /^(share|joinchat|addstickers|addlist|addemoji|proxy|socks|invoice|boost|giftcode)$|bot$|admin|support|helpdesk|official|^vinuchain|^vinu_news$/i;
+/** Telegram features and bots. */
+const NOT_A_PERSON = /^(share|joinchat|addstickers|addlist|addemoji|proxy|socks|invoice|boost|giftcode)$|bot$/i;
+/** Looks like this group or its staff. Matched without underscores; no pattern catches every lookalike. */
+const LOOKS_LIKE_STAFF = /admin|support|helpdesk|official|team|moderator|mod$|foundation|telegram|vinuchain|vinunews/i;
 
 /** The Telegram username a validator published as its contact or website, if it did. */
 export function telegramHandle({ contact, website } = {}) {
   for (const link of [contact, website]) {
     const found = typeof link === 'string' ? TELEGRAM_LINK.exec(link.trim()) : null;
     const handle = found?.[1] ?? found?.[2];
-    if (handle && !NEVER_TAG.test(handle)) return handle;
+    if (handle && !NOT_A_PERSON.test(handle) && !LOOKS_LIKE_STAFF.test(handle.replaceAll('_', ''))) return handle;
   }
   return null;
 }

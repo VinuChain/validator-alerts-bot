@@ -194,6 +194,13 @@ test('only a Telegram username link becomes a tag', () => {
     'https://t.me/VinuChain_Support',
     'https://t.me/group_admin',
     'https://t.me/vinu_news',
+    'https://t.me/vinu_chain',
+    'https://t.me/TheVinuChain',
+    'https://t.me/VinuTeam',
+    'https://t.me/VinuMod',
+    'https://t.me/Vinu_Moderator',
+    'https://t.me/VinuFoundation',
+    'https://t.me/telegram',
     'https://name.t.me.evil.com',
     'https://evil.com/https://t.me/someone',
     'https://t.me.evil.com/someone',
@@ -205,7 +212,10 @@ test('only a Telegram username link becomes a tag', () => {
   assert.equal(telegramHandle(undefined), null);
   assert.equal(telegramHandle({ website: 'https://BigTman123.t.me' }), 'BigTman123');
   assert.equal(telegramHandle({ contact: 'https://t.me/abcd?direct' }), 'abcd');
-  assert.equal(telegramHandle({ contact: 'https://t.me/MelkorVINU' }), 'MelkorVINU');
+  // every handle validators publish today
+  for (const handle of ['BigTman123', 'milltayishere', 'MelkorVINU', 'Digital_Mario', 'imaldev', 'bartoosz', 'linkwith_yasin']) {
+    assert.equal(telegramHandle({ contact: `https://t.me/${handle}` }), handle);
+  }
 });
 
 test('a long name is never cut in the middle of a character', () => {

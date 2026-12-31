@@ -17,7 +17,7 @@ A validator alert tags the validator's Telegram contact when its published recor
 has a Telegram username link as its contact or website. The chain (StakerInfo)
 holds only the address of that record; whoever controls the file there can change
 it at any time, and can name any username. So the message says the validator set
-it, and bots and handles that look like this group or its staff are never tagged.
+it, and bots and obvious lookalikes of this group or its staff are not tagged.
 Telegram only notifies people who are members of the group.
 
 Names and contacts are read through the staking site's API on vinuchain.org, which
