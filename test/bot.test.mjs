@@ -416,7 +416,7 @@ test('a failed run opens one issue, notes it at most daily, and always notes a l
   const slash = (path) => path.replaceAll('\\', '/');
   const calls = slash(join(dir, 'calls'));
   // a stand-in for gh: records what it is asked and answers `issue list` with $FOUND
-  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env bash\necho "$*" >> '${calls}'\ncase "$*" in *nobody*) exit 1;; esac\n[ "$2" != list ] || printf '%s' "$FOUND"\n`, { mode: 0o755 });
+  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env bash\necho "$*" >> '${calls}'\ncase "$*" in *"add-assignee nobody"*) exit 1;; esac\n[ "$2" != list ] || printf '%s' "$FOUND"\n[ "$2" != create ] || echo https://github.test/o/r/issues/9\n`, { mode: 0o755 });
   const script = slash(fileURLToPath(new URL('../.github/report-failure.sh', import.meta.url)));
   const report = async (found, assignee = 'someone', unsent = '') => {
     rmSync(calls, { force: true });
@@ -424,14 +424,16 @@ test('a failed run opens one issue, notes it at most daily, and always notes a l
     await run('bash', ['-c', `PATH="$(cd '${slash(dir)}' && pwd):$PATH" bash '${script}'`], { env });
     return readFileSync(calls, 'utf8');
   };
-  assert.match(await report(''), /^issue create .*--assignee someone .*actions\/runs\/7/m);
-  assert.doesNotMatch(await report('', ''), /--assignee/);
+  const opened = await report('');
+  assert.match(opened, /^issue create --repo o\/r --title [^\n]*run failed --body A run [^\n]*actions\/runs\/7$/m);
+  assert.match(opened, /^issue edit https:\/\/github\.test\/o\/r\/issues\/9 --add-assignee someone$/m);
+  assert.doesNotMatch(await report('', ''), /add-assignee/);
+  assert.match(await report('', 'someone', 'true'), /--body An alert was dropped or did not reach Telegram/);
   assert.doesNotMatch(await report('12 3600'), /^issue (create|comment)/m);
   assert.match(await report('12 90000'), /^issue comment 12 /m);
   assert.match(await report('12 3600', 'someone', 'true'), /^issue comment 12 .*did not reach Telegram/m);
-  // an assignee GitHub refuses (the stand-in refuses "nobody") still leaves an issue
+  // an assignee GitHub refuses (the stand-in refuses "nobody") still leaves one issue
   const refused = await report('', 'nobody');
-  assert.equal(refused.match(/^issue create /gm).length, 2);
-  assert.match(refused, /^issue create --repo o\/r --title [^\n]*run failed --body /m);
+  assert.equal(refused.match(/^issue create /gm).length, 1);
   assert.match(refused, /author\.login == "app\/github-actions"/);
 });

@@ -11,20 +11,22 @@ run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 found=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title,updatedAt,author \
   --jq "map(select(.title == \"$title\" and .author.login == \"app/github-actions\")) | .[0] // empty | \"\(.number) \(now - (.updatedAt | fromdate) | floor)\"")
 
-create() {
-  gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" "$@" \
-    --body "A run of the alerts workflow failed: $run
-
-Close this once it is fixed. While it is open, later failures are noted at most once a day,
-and a lost or late alert every time."
-}
 comment() { gh issue comment "${found% *}" --repo "$GITHUB_REPOSITORY" --body "$1: $run"; }
+lost='An alert was dropped or did not reach Telegram'
 
 if [ -z "$found" ]; then
-  # A wrong or departed assignee must not cost the report.
-  if [ -n "${ASSIGNEE:-}" ]; then create --assignee "$ASSIGNEE" || create; else create; fi
+  what='A run of the alerts workflow failed'
+  [ "${UNSENT:-}" != true ] || what="$lost"
+  url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$what: $run
+
+Close this once it is fixed. While it is open, later failures are noted at most once a day,
+and a lost or late alert every time.")
+  # Assigned afterwards, so that a wrong or departed assignee cannot cost the report.
+  if [ -n "${ASSIGNEE:-}" ]; then
+    gh issue edit "$url" --add-assignee "$ASSIGNEE" || echo "::warning::could not assign $url"
+  fi
 elif [ "${UNSENT:-}" = true ]; then
-  comment "An alert was dropped or did not reach Telegram"
+  comment "$lost"
 elif [ "${found#* }" -ge 86400 ]; then
-  comment "Still failing"
+  comment 'Still failing'
 fi
