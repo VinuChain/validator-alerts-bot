@@ -43,7 +43,5 @@
   },
   "down": {},
   "lastBlock": 15783974,
-  "pending": [
-    "🟢 <b>Validator Back Online</b>\nValidator ID: <b>31</b>\nName: <code>anonymous</code>\nLast reported offline time: 1d 9h\nEpoch: 8632"
-  ]
+  "pending": []
 }
