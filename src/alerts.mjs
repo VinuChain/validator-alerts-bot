@@ -115,14 +115,33 @@ export function formatDuration(seconds) {
 
 const formatStake = (wei) => `${(wei / 10n ** 18n).toLocaleString('en-US')} VC`;
 
+const TELEGRAM_LINK = /^https?:\/\/(?:www\.)?(?:t|telegram)\.me\/([a-z][a-z0-9_]{4,31})\/?$/i;
+/** Paths on t.me that are Telegram features rather than people. */
+const NOT_A_PERSON = /^(share|joinchat|addstickers|addlist|addemoji|proxy|socks|invoice|boost|giftcode)$|bot$/i;
+
+/** The Telegram username a validator published as its contact or website, if it did. */
+export function telegramHandle({ contact, website } = {}) {
+  for (const link of [contact, website]) {
+    const handle = typeof link === 'string' ? TELEGRAM_LINK.exec(link.trim())?.[1] : undefined;
+    if (handle && !NOT_A_PERSON.test(handle)) return handle;
+  }
+  return null;
+}
+
 /** Names are chosen by validators, so keep them short and inside <code>, which Telegram never links. */
-function nameLine(names, id) {
-  if (!names.has(id)) return null; // it has a name record that could not be read: no line beats a wrong one
-  const name = names.get(id).replace(/\s+/g, ' ').trim().slice(0, 64);
+function nameLine(profile) {
+  if (!profile) return null; // it has a record that could not be read: no line beats a wrong one
+  const name = (profile.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 64);
   return `Name: <code>${escapeHtml(name || 'anonymous')}</code>`;
 }
 
-function renderEvent(event, names, explorerUrl) {
+/** Outside <code>, so that Telegram notifies the person. The pattern leaves nothing to escape. */
+function contactLine(profile) {
+  const handle = telegramHandle(profile);
+  return handle ? `Contact: @${handle}` : null;
+}
+
+function renderEvent(event, profiles, explorerUrl) {
   const { validator: v, type } = event;
   if (type === 'chainStalled') {
     return [
@@ -133,7 +152,8 @@ function renderEvent(event, names, explorerUrl) {
   if (type === 'chainResumed') {
     return ['🟢 <b>VinuChain blocks are back</b>', `New blocks again after about ${formatDuration(event.seconds)}.`].join('\n');
   }
-  const who = [`Validator ID: <b>${v.id}</b>`, nameLine(names, v.id)];
+  const profile = profiles.get(v.id);
+  const who = [`Validator ID: <b>${v.id}</b>`, nameLine(profile), contactLine(profile)];
   const offline = () => {
     const left = event.deactivateAfterSeconds - v.offlineSeconds - event.secondsSinceSeal;
     return [
@@ -183,9 +203,9 @@ function renderEvent(event, names, explorerUrl) {
 }
 
 /** Joins the events into as few messages as Telegram's length limit allows. */
-export function renderMessages(events, names, explorerUrl) {
+export function renderMessages(events, profiles, explorerUrl) {
   const messages = [];
-  for (const text of events.map((e) => renderEvent(e, names, explorerUrl))) {
+  for (const text of events.map((e) => renderEvent(e, profiles, explorerUrl))) {
     const last = messages.at(-1);
     if (last && last.length + text.length + 2 <= MESSAGE_LIMIT) messages[messages.length - 1] = `${last}\n\n${text}`;
     else messages.push(text);

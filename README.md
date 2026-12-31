@@ -13,6 +13,11 @@ Posts VinuChain mainnet validator alerts into the Telegram topic
 | 🆕 New Validator | A validator is created |
 | 🚨 VinuChain may have stopped | The public RPC shows no new block for 30 minutes (and again when blocks return) |
 
+A validator alert tags the validator's Telegram contact when its on-chain record
+(StakerInfo) has a `t.me/<username>` link as its contact or website. Telegram only
+notifies people who are members of the group. The validator writes that record, so
+it can name any username.
+
 A down alert also shows the validator's share of stake, how long is left before it
 is removed, and a warning once 20% or more of the stake is offline.
 

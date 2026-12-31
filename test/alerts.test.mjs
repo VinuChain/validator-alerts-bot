@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluate, formatDuration, renderMessages } from '../src/alerts.mjs';
+import { evaluate, formatDuration, renderMessages, telegramHandle } from '../src/alerts.mjs';
 
 const VC = 10n ** 18n;
 const rules = { offlineThresholdSeconds: 1800, reminderSeconds: 86_400, stallSeconds: 1800 };
@@ -152,11 +152,11 @@ test('the stake warning appears at 20% offline', () => {
 
 test('names are escaped, shortened and never linkable', () => {
   const { events } = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })]));
-  const [text] = renderMessages(events, new Map([[1, '<a href="x">claim-vc.com</a>\n\n@admin ' + 'z'.repeat(100)]]), 'https://x');
+  const [text] = renderMessages(events, new Map([[1, { name: '<a href="x">claim-vc.com</a>\n\n@admin ' + 'z'.repeat(100) }]]), 'https://x');
   const name = text.split('\n').find((line) => line.startsWith('Name:'));
   assert.match(name, /^Name: <code>&lt;a href="x"&gt;claim-vc\.com&lt;\/a&gt; @admin z+<\/code>$/);
   assert.ok(name.length < 130);
-  assert.match(renderMessages(events, new Map([[1, '']]), 'https://x')[0], /Name: <code>anonymous<\/code>/);
+  assert.match(renderMessages(events, new Map([[1, {}]]), 'https://x')[0], /Name: <code>anonymous<\/code>/);
   assert.doesNotMatch(renderMessages(events, new Map(), 'https://x')[0], /Name:/);
 });
 
@@ -170,4 +170,30 @@ test('many events are split under the Telegram limit without losing any', () => 
 
 test('durations', () => {
   assert.deepEqual([59, 3600, 105_118, 432_000].map(formatDuration), ['0m', '1h 0m', '1d 5h', '5d']);
+});
+
+test('only a Telegram username link becomes a tag', () => {
+  assert.equal(telegramHandle({ contact: 'https://t.me/Digital_Mario', website: 'https://t.me/other_one' }), 'Digital_Mario');
+  assert.equal(telegramHandle({ contact: 'https://x.com/someone', website: 'http://telegram.me/BigTman123/' }), 'BigTman123');
+  for (const link of [
+    'https://t.me/+AbCdEf12345',
+    'https://t.me/joinchat/AbCdEf12345',
+    'https://t.me/share/url?url=x',
+    'https://t.me/somechannel/23',
+    'https://t.me/some_bot',
+    'https://t.me/abcd',
+    'https://evil.com/https://t.me/someone',
+    'https://t.me.evil.com/someone',
+    'https://t.me/a"><b>x',
+    'someone@t.me',
+  ]) {
+    assert.equal(telegramHandle({ contact: link }), null, link);
+  }
+  assert.equal(telegramHandle(undefined), null);
+});
+
+test('the tag is added to every validator alert, outside <code>', () => {
+  const { events } = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })]));
+  const [text] = renderMessages(events, new Map([[1, { name: 'Node', contact: 'https://t.me/imaldev' }]]), 'https://x');
+  assert.match(text, /^Contact: @imaldev$/m);
 });

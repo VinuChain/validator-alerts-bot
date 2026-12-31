@@ -74,38 +74,38 @@ async function deliver(state, pending) {
   }
 }
 
-async function fetchNames() {
+async function fetchProfiles() {
   try {
     const res = await fetch(config.namesUrl, { signal: AbortSignal.timeout(50_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const { stakers } = await res.json();
-    return new Map(stakers.map((s) => [Number(s.id), String(s.stakerInfo?.name ?? '')]));
+    return new Map(stakers.map((s) => [Number(s.id), s.stakerInfo ?? {}]));
   } catch (error) {
-    log(`validator names unavailable: ${error.message}`);
+    log(`validator records unavailable: ${error.message}`);
     return new Map();
   }
 }
 
-/** Names by validator id: '' means no name was ever set, a missing id means it could not be read. */
-async function namesFor(events) {
+/** Records by validator id: {} means none was ever set, a missing id means it could not be read. */
+async function profilesFor(events) {
   const ids = [...new Set(events.flatMap((e) => (e.validator ? [e.validator.id] : [])))];
   if (!ids.length) return new Map();
-  const names = await fetchNames();
-  for (const id of ids.filter((i) => !names.has(i))) {
+  const profiles = await fetchProfiles();
+  for (const id of ids.filter((i) => !profiles.has(i))) {
     try {
-      if (!(await hasNameRecord(rpc, id))) names.set(id, '');
+      if (!(await hasNameRecord(rpc, id))) profiles.set(id, {});
     } catch (error) {
-      log(`name record of #${id} unavailable: ${error.message}`);
+      log(`record of #${id} unavailable: ${error.message}`);
     }
   }
-  return names;
+  return profiles;
 }
 
 async function poll() {
   const { state: previous, pending } = loadState();
   if (!dryRun) await deliver(previous, pending);
   const { events, state } = evaluate(previous, await readChain(rpc), config.rules);
-  const messages = events.length ? renderMessages(events, await namesFor(events), config.explorerUrl) : [];
+  const messages = events.length ? renderMessages(events, await profilesFor(events), config.explorerUrl) : [];
   const summary = events.map((e) => (e.validator ? `${e.type} #${e.validator.id}` : e.type)).join(', ');
   if (dryRun) {
     for (const message of messages) console.log(`\n${message}\n`);
