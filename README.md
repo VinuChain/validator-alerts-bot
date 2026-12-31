@@ -36,7 +36,8 @@ starts and ends between two seals is never reported.
 If a third of the stake goes offline the chain stops and seals no more epochs. The
 stopped-chain alert covers that. It also fires if only the public RPC node is stuck,
 which is why it says "may". If the RPC is unreachable, or behind what the bot has
-already seen, the run fails and posts nothing.
+already seen, the run fails and posts no new alerts; messages left from an earlier
+run are still sent.
 
 ## How it runs
 

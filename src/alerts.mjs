@@ -143,8 +143,8 @@ export function telegramHandle({ contact, website } = {}) {
 /** Names are chosen by validators, so keep them short and inside <code>, which Telegram never links. */
 function nameLine(profile) {
   if (!profile) return null; // it has a record that could not be read: no line beats a wrong one
-  // Cut by code point: half a character is not valid text.
-  const name = Array.from(String(profile.name ?? '').replace(/\s+/g, ' ').trim()).slice(0, 64).join('');
+  // Half a character is not valid text: repair any in the record, and cut by code point.
+  const name = Array.from(String(profile.name ?? '').toWellFormed().replace(/\s+/g, ' ').trim()).slice(0, 64).join('');
   return `Name: <code>${escapeHtml(name || 'anonymous')}</code>`;
 }
 

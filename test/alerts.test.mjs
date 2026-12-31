@@ -213,6 +213,9 @@ test('a long name is never cut in the middle of a character', () => {
   const [text] = renderMessages(events, new Map([[1, { name: 'a'.repeat(63) + '\u{1F600}\u{1F600}' }]]), 'https://x');
   assert.ok(text.isWellFormed());
   assert.match(text, /a\u{1F600}<\/code>/u);
+  // a record can already hold half a character: JSON allows it
+  const [broken] = renderMessages(events, new Map([[1, JSON.parse('{"name":"x\\ud800"}')]]), 'https://x');
+  assert.ok(broken.isWellFormed());
 });
 
 test('the tag is added to every validator alert, outside <code>', () => {
