@@ -29,6 +29,14 @@ check_once() {
   return "$failed"
 }
 
+# True once someone else has pushed to the state branch: every later save here would
+# be refused, so it is time for a run that loads their copy.
+state_moved() {
+  local head
+  head=$(timeout -k 10 60 git -C "$state_dir" ls-remote origin refs/heads/state | cut -f1)
+  [ -n "$head" ] && ! git -C "$state_dir" merge-base --is-ancestor "$head" HEAD 2>/dev/null
+}
+
 # True once main is no longer the commit this run started from.
 main_moved() {
   [ -n "${GITHUB_SHA:-}" ] || return 1
@@ -46,6 +54,7 @@ while true; do
   else
     failures=$((failures + 1))
     echo "::warning::A check failed; see the log above."
+    state_moved && break
   fi
   # A fresh machine may do better than this one.
   [ "$failures" -ge 6 ] && break

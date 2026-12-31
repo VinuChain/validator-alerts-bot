@@ -55,11 +55,18 @@ accepts it but the reply is lost, or if the save after sending fails.
 
 A run shows as failed in the Actions tab if its last check failed, or if a send to
 Telegram failed or a message was dropped at any point in it; other failed checks show
-as warnings. After six failed checks in a row a run ends early and hands over to a new
-one. A run picks up a change to
-`main` within one check by ending and starting the next. GitHub disables schedules in
-public repositories after 60 days without repository activity, so if the topic goes
-quiet, check that the workflow is still enabled and has a run in progress.
+as warnings. A failed run also opens the issue "Validator alerts: a run failed",
+assigned to the repository variable `ALERT_ASSIGNEE`, and adds to it at most once a
+day until it is closed.
+
+A run hands over early after six failed checks in a row, when someone else has pushed
+to `state`, or within one check of a change to `main`. A run that never reaches the end
+of its loop (it could not start, or timed out) is replaced after 10 minutes.
+
+The `state` branch gains a commit at almost every check, about 50,000 small ones a
+year. GitHub disables scheduled workflows in public repositories after 60 days without
+repository activity, and a disabled workflow cannot start the next run either, so if
+the topic goes quiet, check that the workflow is enabled and has a run in progress.
 
 - The token is the repository secret `TELEGRAM_BOT_TOKEN`.
 - Actions → Validator alerts → Run workflow does a dry run by default. With dry run

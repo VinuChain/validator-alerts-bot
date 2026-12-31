@@ -72,23 +72,43 @@ jobs:
         working-directory: ../state
         run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
 
-  # A separate job, so that only these few lines hold the right to start runs.
+  # Separate jobs, so that only a few lines hold the right to start runs or write issues.
   handover:
     needs: check
-    # Not after a cancel: a cancelled run starts no successor.
-    if: ${{ !cancelled() && needs.check.outputs.finished == 'true' }}
+    # After a failure or a timeout too, but not after a cancel.
+    if: ${{ !cancelled() && !inputs.dry_run }}
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 20
     permissions:
       actions: write
     steps:
       - name: Start the next run
         env:
           GH_TOKEN: ${{ github.token }}
+          FINISHED: ${{ needs.check.outputs.finished }}
         run: |
+          # A run that never reached the end of its loop waits, so that a lasting fault
+          # cannot start runs one after another.
+          [ "$FINISHED" = true ] || sleep 600
           start() { timeout -k 10 60 gh workflow run alerts.yml --repo "$GITHUB_REPOSITORY" --ref main -f dry_run=false; }
           for wait in 5 15 30 60; do
             start && exit 0
             sleep "$wait"
           done
           start
+
+  report:
+    needs: [check, handover]
+    if: ${{ !cancelled() && !inputs.dry_run && (needs.check.result != 'success' || needs.handover.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSIGNEE: ${{ vars.ALERT_ASSIGNEE }}
+        run: bash .github/report-failure.sh

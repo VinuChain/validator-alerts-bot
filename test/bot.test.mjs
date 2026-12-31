@@ -23,6 +23,8 @@ async function harness(t) {
     failAfter: Infinity,
     rpcFail: false,
     rpcHang: false,
+    blockReads: 0,
+    onBlockRead: null,
     block: 16,
     nameRecords: new Set([2]),
     nameFailures: 0,
@@ -30,6 +32,7 @@ async function harness(t) {
   };
   const answer = ({ method, params, id }) => {
     if (method === 'eth_getBlockByNumber') {
+      world.onBlockRead?.((world.blockReads += 1));
       const now = Math.floor(Date.now() / 1000);
       return { id, result: { number: `0x${world.block.toString(16)}`, timestamp: `0x${now.toString(16)}` } };
     }
@@ -250,17 +253,34 @@ async function loopHarness(t) {
   const saved = () => JSON.parse(git('-C', remote, 'show', 'state:state.json'));
   const finished = () => existsSync(output) && readFileSync(output, 'utf8').includes('finished=true');
   const checks = (stdout) => stdout.match(/checked epoch/g)?.length ?? 0;
-  return { world, loop, saved, finished, checks, git, remote, state };
+  // A commit on main, made from a repository of its own.
+  const other = slash(join(dir, 'main'));
+  git('init', '--quiet', other);
+  const moveMain = () => {
+    git('-C', other, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'main');
+    git('-C', other, 'push', '--quiet', '--force', remote, 'HEAD:refs/heads/main');
+    return git('-C', other, 'rev-parse', 'HEAD');
+  };
+  // Ends the loop after a given number of checks by moving main, so that nothing depends on timing.
+  const endAfter = (count, each) => {
+    const GITHUB_SHA = moveMain();
+    world.onBlockRead = (n) => {
+      each?.(n);
+      if (n === count) moveMain();
+    };
+    return { GITHUB_SHA, INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' };
+  };
+  return { world, loop, saved, finished, checks, git, remote, state, dir, moveMain, endAfter };
 }
 
 // Git Bash is needed on Windows; the workflow itself runs on Linux.
 const noBash = { skip: process.platform === 'win32' && !process.env.MSYSTEM };
 
 test('the loop checks repeatedly, posts once and saves to the state branch', noBash, async (t) => {
-  const { world, loop, saved, finished, checks } = await loopHarness(t);
-  const result = await loop();
+  const { world, loop, saved, finished, checks, endAfter } = await loopHarness(t);
+  const result = await loop(endAfter(3));
   assert.equal(result.code, 0, result.stdout);
-  assert.ok(checks(result.stdout) >= 2, result.stdout);
+  assert.equal(checks(result.stdout), 3, result.stdout);
   assert.equal(world.sent.length, 1);
   assert.deepEqual(saved().pending, []);
   assert.ok(finished());
@@ -285,9 +305,8 @@ test('the loop gives up on this machine after six failed checks in a row', noBas
 });
 
 test('the loop hands over early once main has moved on', noBash, async (t) => {
-  const { loop, checks, finished, git, remote, state } = await loopHarness(t);
-  git('-C', state, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'main');
-  git('-C', state, 'push', '--quiet', remote, 'HEAD:refs/heads/main');
+  const { loop, checks, finished, moveMain } = await loopHarness(t);
+  moveMain();
   const result = await loop({ GITHUB_SHA: 'an-older-commit', LOOP_SECONDS: '600' });
   assert.equal(result.code, 0, result.stdout);
   assert.equal(checks(result.stdout), 1);
@@ -295,19 +314,17 @@ test('the loop hands over early once main has moved on', noBash, async (t) => {
 });
 
 test('the loop stays on while main is where the run started', noBash, async (t) => {
-  const { loop, checks, git, remote, state } = await loopHarness(t);
-  git('-C', state, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'main');
-  git('-C', state, 'push', '--quiet', remote, 'HEAD:refs/heads/main');
-  const result = await loop({ GITHUB_SHA: git('-C', state, 'rev-parse', 'HEAD') });
+  const { loop, checks, endAfter } = await loopHarness(t);
+  const result = await loop(endAfter(3));
   assert.equal(result.code, 0, result.stdout);
-  assert.ok(checks(result.stdout) >= 2, result.stdout);
+  assert.equal(checks(result.stdout), 3, result.stdout);
 });
 
 test('a dropped message marks the run as failed even though later checks pass', noBash, async (t) => {
-  const { world, loop, finished, checks } = await loopHarness(t);
+  const { world, loop, finished, checks, endAfter } = await loopHarness(t);
   world.telegramError = { ok: false, error_code: 400, description: "Bad Request: can't parse entities" };
-  const result = await loop();
-  assert.ok(checks(result.stdout) >= 2, result.stdout);
+  const result = await loop(endAfter(2));
+  assert.equal(checks(result.stdout), 2, result.stdout);
   assert.equal(result.code, 1);
   assert.match(result.stdout, /::error::/);
   assert.ok(finished());
@@ -336,4 +353,71 @@ test('retry.sh tries a failing command again', noBash, async (t) => {
   rmSync(count);
   await assert.rejects(run('bash', [script, ...flaky(4)], { env }));
   assert.equal(readFileSync(count, 'utf8').split('x').length - 1, 3);
+});
+
+// LOOP_SECONDS=0 means exactly one check, so nothing a later check does can hide a mistake.
+test('one check leaves nothing pending on the state branch', noBash, async (t) => {
+  const { world, loop, saved, checks } = await loopHarness(t);
+  const result = await loop({ LOOP_SECONDS: '0' });
+  assert.equal(checks(result.stdout), 1);
+  assert.equal(world.sent.length, 1);
+  assert.deepEqual(saved().pending, []);
+});
+
+test('messages left over still go out when the check fails', noBash, async (t) => {
+  const { world, loop, saved } = await loopHarness(t);
+  world.telegramError = { ok: false, error_code: 403, description: 'no rights' };
+  await loop({ LOOP_SECONDS: '0' });
+  assert.equal(saved().pending.length, 1);
+  Object.assign(world, { telegramError: null, rpcFail: true });
+  // the second run starts from the same worktree, as a later check would
+  const result = await loop({ LOOP_SECONDS: '0' });
+  assert.equal(result.code, 1);
+  assert.equal(world.sent.length, 1);
+  assert.deepEqual(saved().pending, []);
+});
+
+test('a good check starts the count of failures again', noBash, async (t) => {
+  const { world, loop, checks, endAfter } = await loopHarness(t);
+  // five failures, a success, five failures, a success; then main moves and ends the loop
+  const result = await loop(endAfter(12, (n) => (world.rpcFail = n % 6 !== 0)));
+  assert.equal(result.stdout.match(/poll failed/g).length, 10, result.stdout);
+  assert.equal(checks(result.stdout), 2);
+  assert.equal(result.code, 0);
+});
+
+test('the loop hands over at once when someone else has changed the state', noBash, async (t) => {
+  const { world, loop, finished, git, remote, dir } = await loopHarness(t);
+  const other = join(dir, 'other').replaceAll('\\', '/');
+  world.onBlockRead = (n) => {
+    if (n !== 1) return;
+    git('init', '--quiet', other);
+    git('-C', other, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'by hand');
+    git('-C', other, 'push', '--quiet', remote, 'HEAD:refs/heads/state');
+  };
+  const result = await loop({ INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' });
+  assert.equal(result.code, 1);
+  assert.equal(world.blockReads, 1);
+  assert.equal(world.sent.length, 0);
+  assert.ok(finished());
+});
+
+test('a failed run opens one issue, then adds to it at most once a day', noBash, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'vab-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const slash = (path) => path.replaceAll('\\', '/');
+  const calls = slash(join(dir, 'calls'));
+  // a stand-in for gh: records what it is asked and answers `issue list` with $FOUND
+  writeFileSync(join(dir, 'gh'), `#!/usr/bin/env bash\necho "$*" >> '${calls}'\n[ "$2" != list ] || printf '%s' "$FOUND"\n`, { mode: 0o755 });
+  const script = slash(fileURLToPath(new URL('../.github/report-failure.sh', import.meta.url)));
+  const report = async (found, assignee = 'someone') => {
+    rmSync(calls, { force: true });
+    const env = { ...process.env, FOUND: found, ASSIGNEE: assignee, GITHUB_SERVER_URL: 'https://github.test', GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '7' };
+    await run('bash', ['-c', `PATH="$(cd '${slash(dir)}' && pwd):$PATH" bash '${script}'`], { env });
+    return readFileSync(calls, 'utf8');
+  };
+  assert.match(await report(''), /^issue create .*--assignee someone .*actions\/runs\/7/m);
+  assert.doesNotMatch(await report('', ''), /--assignee/);
+  assert.doesNotMatch(await report('12 3600'), /^issue (create|comment)/m);
+  assert.match(await report('12 90000'), /^issue comment 12 /m);
 });
