@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// VinuChain validator alerts for Telegram. Flags: --once (one poll), --dry-run (print, save nothing).
+// VinuChain validator alerts for Telegram. Flags: --once (one poll), --dry-run (print, save nothing),
+// --queue (check and save the messages without sending), --send (send what is queued, check nothing).
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { evaluate, renderMessages } from './src/alerts.mjs';
 import { createRpc, hasNameRecord, readChain } from './src/chain.mjs';
@@ -8,6 +9,9 @@ import { createSender, Undeliverable } from './src/telegram.mjs';
 const env = process.env;
 const once = process.argv.includes('--once');
 const dryRun = process.argv.includes('--dry-run');
+const queueOnly = process.argv.includes('--queue');
+const sendOnly = process.argv.includes('--send');
+const sending = !dryRun && !queueOnly;
 
 function number(name, fallback) {
   const value = Number(env[name] || fallback);
@@ -30,13 +34,13 @@ const config = {
   },
 };
 
-const token = dryRun
+const token = !sending
   ? ''
   : (env.TELEGRAM_BOT_TOKEN_FILE
       ? readFileSync(env.TELEGRAM_BOT_TOKEN_FILE, 'utf8')
       : (env.TELEGRAM_BOT_TOKEN ?? '')
     ).trim();
-if (!dryRun && !token) throw new Error('set TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN_FILE');
+if (sending && !token) throw new Error('set TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN_FILE');
 
 const rpc = createRpc(config.rpcUrl);
 const send = createSender({ token, chatId: config.chatId, threadId: config.threadId, apiBase: env.TELEGRAM_API_BASE });
@@ -84,15 +88,18 @@ async function deliver(state, pending) {
 }
 
 async function fetchProfiles() {
-  try {
-    const res = await fetch(config.namesUrl, { signal: AbortSignal.timeout(50_000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const { stakers } = await res.json();
-    return new Map(stakers.map((s) => [Number(s.id), s.stakerInfo ?? {}]));
-  } catch (error) {
-    log(`validator records unavailable: ${error.message}`);
-    return new Map();
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const res = await fetch(config.namesUrl, { signal: AbortSignal.timeout(30_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { stakers } = await res.json();
+      return new Map(stakers.map((s) => [Number(s.id), s.stakerInfo ?? {}]));
+    } catch (error) {
+      log(`validator records unavailable (try ${attempt} of 3): ${error.message}`);
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
   }
+  return new Map();
 }
 
 /** Records by validator id: {} means none was ever set, a missing id means it could not be read. */
@@ -112,25 +119,27 @@ async function profilesFor(events) {
 
 async function poll() {
   const { state: previous, pending } = loadState();
-  if (!dryRun) await deliver(previous, pending);
+  if (sending) await deliver(previous, pending);
+  if (sendOnly) return previous;
   const { events, state } = evaluate(previous, await readChain(rpc), config.rules);
   const messages = events.length ? renderMessages(events, await profilesFor(events), config.explorerUrl) : [];
   const summary = events.map((e) => (e.validator ? `${e.type} #${e.validator.id}` : e.type)).join(', ');
   if (dryRun) {
     for (const message of messages) console.log(`\n${message}\n`);
     if (events.length) log(`would send: ${summary}`);
-  } else {
-    saveState(state, messages); // queued before sending, so nothing is lost if a send fails
-    await deliver(state, [...messages]);
-    if (events.length) log(`sent: ${summary}`);
+    return state;
   }
+  const queued = [...pending, ...messages];
+  saveState(state, queued); // queued before sending, so nothing is lost if a send fails
+  if (sending) await deliver(state, queued);
+  if (events.length) log(`${sending ? 'sent' : 'queued'}: ${summary}`);
   return state;
 }
 
 for (;;) {
   try {
     const state = await poll();
-    if (once) log(`checked epoch ${state.lastEpoch}, ${state.lastValidatorId} validators`);
+    if (once && !sendOnly) log(`checked epoch ${state.lastEpoch}, ${state.lastValidatorId} validators`);
   } catch (error) {
     log(`poll failed: ${error.message}${error.cause ? ` (${error.cause.code ?? error.cause.message})` : ''}`);
     if (once) process.exitCode = 1;

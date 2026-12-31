@@ -31,8 +31,6 @@ jobs:
       - name: Load saved state
         id: load
         run: |
-          # Never post what could not be remembered, or it would repeat every run.
-          git push --quiet --dry-run origin HEAD:refs/heads/write-check
           refs=$(git ls-remote origin refs/heads/state) # a failed lookup stops the run here
           git worktree add --quiet --detach ../state
           cd ../state
@@ -44,26 +42,31 @@ jobs:
             git rm -rfq .
           fi
 
+      # Messages are queued and saved before anything is posted. If the save is
+      # refused, nothing goes out, so nothing can repeat.
       - name: Check validators
+        env:
+          STATE_FILE: ../state/state.json
+          MODE: ${{ inputs.dry_run && '--dry-run' || '--queue' }}
+        run: node bot.mjs --once "$MODE"
+
+      - name: Save queued messages
+        id: queued
+        # Also after a failed check, so that messages left over from an earlier run still go out.
+        if: ${{ !cancelled() && steps.load.outcome == 'success' && !inputs.dry_run }}
+        working-directory: ../state
+        run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
+
+      - name: Send to Telegram
+        id: send
+        if: ${{ !cancelled() && steps.queued.outcome == 'success' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           STATE_FILE: ../state/state.json
-          DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
-        run: node bot.mjs --once $DRY_RUN_FLAG
+        run: node bot.mjs --once --send
 
-      - name: Save state
-        # Also after a failed send: what did arrive must be remembered.
-        if: always() && steps.load.outcome == 'success'
+      - name: Save what was sent
+        # Also after a failed or cancelled send: what did arrive must be remembered.
+        if: ${{ always() && steps.send.outcome != 'skipped' }}
         working-directory: ../state
-        run: |
-          [ -f state.json ] || exit 0
-          git add state.json
-          git diff --cached --quiet && exit 0
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit --quiet -m "state: $(date -u +%FT%TZ)"
-          for wait in 5 15 30 60; do
-            git push --quiet origin HEAD:refs/heads/state && exit 0
-            sleep "$wait"
-          done
-          git push --quiet origin HEAD:refs/heads/state
+        run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"

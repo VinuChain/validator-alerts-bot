@@ -24,6 +24,7 @@ async function harness(t) {
     rpcFail: false,
     block: 16,
     nameRecords: new Set([2]),
+    nameFailures: 0,
     names: [{ id: 2, stakerInfo: { name: 'Node Two' } }],
   };
   const answer = ({ method, params, id }) => {
@@ -52,7 +53,10 @@ async function harness(t) {
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       let reply;
-      if (req.url === '/names') reply = { stakers: world.names };
+      if (req.url === '/names') {
+        if (world.nameFailures-- > 0) res.statusCode = 502;
+        reply = { stakers: world.names };
+      }
       else if (req.url.startsWith('/botTEST:TOKEN/')) {
         if (world.telegramError) reply = world.telegramError;
         else if (world.sent.length >= world.failAfter) reply = { ok: false, error_code: 500, description: 'down' };
@@ -192,4 +196,27 @@ test('a missing topic keeps the message for later', async (t) => {
   world.telegramError = { ok: false, error_code: 400, description: 'Bad Request: message thread not found' };
   assert.equal((await once()).code, 1);
   assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).pending.length, 1);
+});
+
+test('--queue saves without sending or needing the token, --send delivers without reading the chain', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  assert.equal((await once('--queue')).code, 0);
+  assert.equal(world.sent.length, 0);
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).pending.length, 1);
+  // a second check before anything is sent keeps the first message and adds the next
+  Object.assign(world, { epoch: 101, block: 17 });
+  world.validators[0].offline = 7200;
+  await once('--queue');
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).pending.length, 2);
+  world.rpcFail = true;
+  assert.equal((await once('--send')).code, 0);
+  assert.equal(world.sent.length, 2);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).pending, []);
+});
+
+test('the names service is asked again after a failure', async (t) => {
+  const { world, once } = await harness(t);
+  world.nameFailures = 2;
+  await once();
+  assert.match(world.sent[0].text, /Node Two/);
 });

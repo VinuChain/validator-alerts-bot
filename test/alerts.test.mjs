@@ -189,7 +189,12 @@ test('only a Telegram username link becomes a tag', () => {
     'https://t.me/share/url?url=x',
     'https://t.me/somechannel/23',
     'https://t.me/some_bot',
-    'https://t.me/abcd',
+    'https://t.me/abc',
+    'https://t.me/VinuChain',
+    'https://t.me/VinuChain_Support',
+    'https://t.me/group_admin',
+    'https://t.me/vinu_news',
+    'https://name.t.me.evil.com',
     'https://evil.com/https://t.me/someone',
     'https://t.me.evil.com/someone',
     'https://t.me/a"><b>x',
@@ -198,6 +203,9 @@ test('only a Telegram username link becomes a tag', () => {
     assert.equal(telegramHandle({ contact: link }), null, link);
   }
   assert.equal(telegramHandle(undefined), null);
+  assert.equal(telegramHandle({ website: 'https://BigTman123.t.me' }), 'BigTman123');
+  assert.equal(telegramHandle({ contact: 'https://t.me/abcd?direct' }), 'abcd');
+  assert.equal(telegramHandle({ contact: 'https://t.me/MelkorVINU' }), 'MelkorVINU');
 });
 
 test('a long name is never cut in the middle of a character', () => {
@@ -210,5 +218,12 @@ test('a long name is never cut in the middle of a character', () => {
 test('the tag is added to every validator alert, outside <code>', () => {
   const { events } = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })]));
   const [text] = renderMessages(events, new Map([[1, { name: 'Node', contact: 'https://t.me/imaldev' }]]), 'https://x');
-  assert.match(text, /^Contact: @imaldev$/m);
+  assert.match(text, /^Contact \(set by the validator\): @imaldev$/m);
+});
+
+test('a new validator with no record yet is not called anonymous', () => {
+  const state = step(null, chain(5, [validator(1)])).state;
+  const { events } = step(state, chain(5, [validator(1), validator(2, { inSet: false })], { block: 501 }));
+  assert.doesNotMatch(renderMessages(events, new Map([[2, {}]]), 'https://x')[0], /Name:/);
+  assert.match(renderMessages(events, new Map([[2, { name: 'Early' }]]), 'https://x')[0], /Name: <code>Early/);
 });

@@ -120,15 +120,22 @@ export function formatDuration(seconds) {
 
 const formatStake = (wei) => `${(wei / 10n ** 18n).toLocaleString('en-US')} VC`;
 
-const TELEGRAM_LINK = /^https?:\/\/(?:www\.)?(?:t|telegram)\.me\/([a-z][a-z0-9_]{4,31})\/?$/i;
-/** Paths on t.me that are Telegram features rather than people. */
-const NOT_A_PERSON = /^(share|joinchat|addstickers|addlist|addemoji|proxy|socks|invoice|boost|giftcode)$|bot$/i;
+const USERNAME = '([a-z][a-z0-9_]{3,31})';
+/** t.me/name, telegram.me/name or name.t.me, with or without a query. */
+const TELEGRAM_LINK = new RegExp(
+  `^https?://(?:(?:www\\.)?(?:t|telegram)\\.me/${USERNAME}/?|${USERNAME}\\.t\\.me/?)(?:\\?[^#]*)?$`,
+  'i',
+);
+/** Telegram features, bots, and handles that would pass for this group or its staff. */
+const NEVER_TAG =
+  /^(share|joinchat|addstickers|addlist|addemoji|proxy|socks|invoice|boost|giftcode)$|bot$|admin|support|helpdesk|official|^vinuchain|^vinu_news$/i;
 
 /** The Telegram username a validator published as its contact or website, if it did. */
 export function telegramHandle({ contact, website } = {}) {
   for (const link of [contact, website]) {
-    const handle = typeof link === 'string' ? TELEGRAM_LINK.exec(link.trim())?.[1] : undefined;
-    if (handle && !NOT_A_PERSON.test(handle)) return handle;
+    const found = typeof link === 'string' ? TELEGRAM_LINK.exec(link.trim()) : null;
+    const handle = found?.[1] ?? found?.[2];
+    if (handle && !NEVER_TAG.test(handle)) return handle;
   }
   return null;
 }
@@ -144,7 +151,7 @@ function nameLine(profile) {
 /** Outside <code>, so that Telegram notifies the person. The pattern leaves nothing to escape. */
 function contactLine(profile) {
   const handle = telegramHandle(profile);
-  return handle ? `Contact: @${handle}` : null;
+  return handle ? `Contact (set by the validator): @${handle}` : null;
 }
 
 function renderEvent(event, profiles, explorerUrl) {
@@ -159,7 +166,9 @@ function renderEvent(event, profiles, explorerUrl) {
     return ['🟢 <b>VinuChain blocks are back</b>', `The gap was at most ${formatDuration(event.seconds)}.`].join('\n');
   }
   const profile = profiles.get(v.id);
-  const who = [`Validator ID: <b>${v.id}</b>`, nameLine(profile), contactLine(profile)];
+  // A new validator usually publishes its record later, so "anonymous" would be premature.
+  const unnamed = type === 'new' && !profile?.name;
+  const who = [`Validator ID: <b>${v.id}</b>`, unnamed ? null : nameLine(profile), contactLine(profile)];
   const offline = () => {
     const left = event.deactivateAfterSeconds - v.offlineSeconds - event.secondsSinceSeal;
     return [
