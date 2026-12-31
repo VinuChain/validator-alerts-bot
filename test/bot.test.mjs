@@ -428,10 +428,10 @@ test('a failed run opens one issue, notes it at most daily, and always notes a l
   assert.match(opened, /^issue create --repo o\/r --title [^\n]*run failed --body A run [^\n]*actions\/runs\/7$/m);
   assert.match(opened, /^issue edit https:\/\/github\.test\/o\/r\/issues\/9 --add-assignee someone$/m);
   assert.doesNotMatch(await report('', ''), /add-assignee/);
-  assert.match(await report('', 'someone', 'true'), /--body An alert was dropped or did not reach Telegram/);
+  assert.match(await report('', 'someone', 'true'), /--body The send step failed or an alert was dropped/);
   assert.doesNotMatch(await report('12 3600'), /^issue (create|comment)/m);
   assert.match(await report('12 90000'), /^issue comment 12 /m);
-  assert.match(await report('12 3600', 'someone', 'true'), /^issue comment 12 .*did not reach Telegram/m);
+  assert.match(await report('12 3600', 'someone', 'true'), /^issue comment 12 .*an alert was dropped/m);
   // an assignee GitHub refuses (the stand-in refuses "nobody") still leaves one issue
   const refused = await report('', 'nobody');
   assert.equal(refused.match(/^issue create /gm).length, 1);

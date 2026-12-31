@@ -12,7 +12,7 @@ found=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --jso
   --jq "map(select(.title == \"$title\" and .author.login == \"app/github-actions\")) | .[0] // empty | \"\(.number) \(now - (.updatedAt | fromdate) | floor)\"")
 
 comment() { gh issue comment "${found% *}" --repo "$GITHUB_REPOSITORY" --body "$1: $run"; }
-lost='An alert was dropped or did not reach Telegram'
+lost='The send step failed or an alert was dropped'
 
 if [ -z "$found" ]; then
   what='A run of the alerts workflow failed'
