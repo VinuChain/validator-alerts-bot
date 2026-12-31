@@ -25,7 +25,7 @@ check_once() {
     unsent=1
     # Said at once, so that it is known even if this run never reaches its end.
     echo "unsent=true" >> "${GITHUB_OUTPUT:-/dev/null}"
-    echo "::error::A send to Telegram failed or a message was dropped; see the log above."
+    echo "::error::The send step failed or a message was dropped; see the log above."
   fi
   save || failed=1 # what did arrive must be remembered
   return "$failed"
@@ -59,6 +59,7 @@ while true; do
     if state_moved; then
       echo "::notice::Someone else changed the state branch; handing over to a run that loads it."
       failures=0 # nothing is wrong with this run
+      echo "state_moved=true" >> "${GITHUB_OUTPUT:-/dev/null}"
       break
     fi
   fi

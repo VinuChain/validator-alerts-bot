@@ -68,8 +68,9 @@ jobs:
         run: bash .github/run-loop.sh
 
       - name: Save what was sent
-        # Also after a cancelled run: what did arrive must be remembered.
-        if: ${{ always() && steps.load.outcome == 'success' && !inputs.dry_run }}
+        # Also after a cancelled run: what did arrive must be remembered. Not once someone
+        # else has changed the state: that push can only be refused.
+        if: ${{ always() && steps.load.outcome == 'success' && !inputs.dry_run && steps.loop.outputs.state_moved != 'true' }}
         working-directory: ../state
         run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
 

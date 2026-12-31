@@ -251,8 +251,9 @@ async function loopHarness(t) {
     }
   };
   const saved = () => JSON.parse(git('-C', remote, 'show', 'state:state.json'));
-  const finished = () => existsSync(output) && readFileSync(output, 'utf8').includes('finished=true');
-  const unsent = () => existsSync(output) && readFileSync(output, 'utf8').includes('unsent=true');
+  const outputs = () => (existsSync(output) ? readFileSync(output, 'utf8') : '');
+  const finished = () => outputs().includes('finished=true');
+  const unsent = () => outputs().includes('unsent=true');
   const checks = (stdout) => stdout.match(/checked epoch/g)?.length ?? 0;
   // A commit on main, made from a repository of its own.
   const other = slash(join(dir, 'main'));
@@ -271,7 +272,7 @@ async function loopHarness(t) {
     };
     return { GITHUB_SHA, INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' };
   };
-  return { world, loop, saved, finished, unsent, checks, git, remote, state, dir, moveMain, endAfter };
+  return { world, loop, saved, outputs, finished, unsent, checks, git, remote, state, dir, moveMain, endAfter };
 }
 
 // Git Bash is needed on Windows; the workflow itself runs on Linux.
@@ -389,7 +390,7 @@ test('a good check starts the count of failures again', noBash, async (t) => {
 });
 
 test('the loop hands over at once when someone else has changed the state', noBash, async (t) => {
-  const { world, loop, finished, git, remote, dir } = await loopHarness(t);
+  const { world, loop, finished, outputs, git, remote, dir } = await loopHarness(t);
   const other = join(dir, 'other').replaceAll('\\', '/');
   world.onBlockRead = (n) => {
     if (n !== 1) return;
@@ -397,7 +398,11 @@ test('the loop hands over at once when someone else has changed the state', noBa
     git('-C', other, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'by hand');
     git('-C', other, 'push', '--quiet', remote, 'HEAD:refs/heads/state');
   };
-  const result = await loop({ INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' });
+  const started = Date.now();
+  const result = await loop({ INTERVAL_SECONDS: '0', LOOP_SECONDS: '600', SAVE_WAITS: '60' });
+  assert.ok(Date.now() - started < 30_000, 'a push that can never succeed is not retried');
+  // the workflow skips its last save on this, which could only be refused
+  assert.ok(outputs().includes('state_moved=true'));
   assert.equal(result.code, 0, result.stdout); // someone's edit is not a failure
   assert.match(result.stdout, /::notice::/);
   assert.equal(world.blockReads, 1);
