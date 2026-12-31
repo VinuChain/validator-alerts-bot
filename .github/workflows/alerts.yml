@@ -1,26 +1,29 @@
 name: Validator alerts
 
 on:
+  # A live run keeps checking for 5.5 hours and then starts the next one. The schedule
+  # only restarts that chain if it breaks; GitHub often runs it hours late.
   schedule:
-    # Off the round minutes: GitHub delays or drops scheduled runs at busy times.
-    - cron: '7,17,27,37,47,57 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Print the messages in the log without posting or saving anything
+        description: Check once and print the messages in the log, without posting or saving
         type: boolean
         default: true
 
 permissions:
   contents: write # saves what has been reported to the "state" branch
+  actions: write # starts the next run
 
+# One live run at a time. A dry run does not wait behind it.
 concurrency:
-  group: validator-alerts
+  group: validator-alerts${{ inputs.dry_run && '-dry' || '' }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -42,31 +45,29 @@ jobs:
             git rm -rfq .
           fi
 
-      # Messages are queued and saved before anything is posted. If the save is
-      # refused, nothing goes out, so nothing can repeat.
-      - name: Check validators
+      - name: Dry run
+        if: ${{ inputs.dry_run }}
         env:
           STATE_FILE: ../state/state.json
-          MODE: ${{ inputs.dry_run && '--dry-run' || '--queue' }}
-        run: node bot.mjs --once "$MODE"
+        run: node bot.mjs --once --dry-run
 
-      - name: Save queued messages
-        id: queued
-        # Also after a failed check, so that messages left over from an earlier run still go out.
-        if: ${{ !cancelled() && steps.load.outcome == 'success' && !inputs.dry_run }}
-        working-directory: ../state
-        run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
-
-      - name: Send to Telegram
-        id: send
-        if: ${{ !cancelled() && steps.queued.outcome == 'success' }}
+      - name: Check until it is time to hand over
+        id: loop
+        if: ${{ !inputs.dry_run }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           STATE_FILE: ../state/state.json
-        run: node bot.mjs --once --send
+        run: bash .github/run-loop.sh
 
       - name: Save what was sent
-        # Also after a failed or cancelled send: what did arrive must be remembered.
-        if: ${{ always() && steps.send.outcome != 'skipped' }}
+        # Also after a cancelled run: what did arrive must be remembered.
+        if: ${{ always() && steps.load.outcome == 'success' && !inputs.dry_run }}
         working-directory: ../state
         run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
+
+      - name: Start the next run
+        # Not after a cancel, so that cancelling stops the chain.
+        if: ${{ !cancelled() && steps.loop.outputs.finished == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run alerts.yml --ref main -f dry_run=false

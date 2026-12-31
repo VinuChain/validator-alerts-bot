@@ -1,6 +1,6 @@
 // Runs the real bot.mjs against a fake RPC node and a fake Telegram.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -97,7 +97,7 @@ async function harness(t) {
       return { code: error.code, stdout: error.stdout };
     }
   };
-  return { world, once, stateFile };
+  return { world, once, stateFile, env, dir };
 }
 
 test('posts into topic 23, once, and saves state', async (t) => {
@@ -219,4 +219,74 @@ test('the names service is asked again after a failure', async (t) => {
   world.nameFailures = 2;
   await once();
   assert.match(world.sent[0].text, /Node Two/);
+});
+
+// .github/run-loop.sh, as the workflow runs it: a state worktree and a remote to push to.
+async function loopHarness(t) {
+  const { world, env, dir } = await harness(t);
+  const slash = (path) => path.replaceAll('\\', '/');
+  const remote = slash(join(dir, 'remote.git'));
+  const state = slash(join(dir, 'state'));
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+  git('init', '--quiet', '--bare', remote);
+  git('init', '--quiet', state);
+  git('-C', state, 'remote', 'add', 'origin', remote);
+  const output = slash(join(dir, 'output'));
+  const loop = async (extra = {}) => {
+    const vars = { ...env, STATE_FILE: `${state}/state.json`, GITHUB_OUTPUT: output, SAVE_WAITS: '0' };
+    delete vars.GITHUB_SHA;
+    Object.assign(vars, { INTERVAL_SECONDS: '1', LOOP_SECONDS: '3' }, extra);
+    const cwd = fileURLToPath(new URL('..', import.meta.url));
+    try {
+      const { stdout } = await run('bash', ['.github/run-loop.sh'], { cwd, env: vars, timeout: 60_000 });
+      return { code: 0, stdout };
+    } catch (error) {
+      return { code: error.code, stdout: error.stdout };
+    }
+  };
+  const saved = () => JSON.parse(git('-C', remote, 'show', 'state:state.json'));
+  const finished = () => existsSync(output) && readFileSync(output, 'utf8').includes('finished=true');
+  const checks = (stdout) => stdout.match(/checked epoch/g)?.length ?? 0;
+  return { world, loop, saved, finished, checks, git, remote, state };
+}
+
+// Git Bash is needed on Windows; the workflow itself runs on Linux.
+const noBash = { skip: process.platform === 'win32' && !process.env.MSYSTEM };
+
+test('the loop checks repeatedly, posts once and saves to the state branch', noBash, async (t) => {
+  const { world, loop, saved, finished, checks } = await loopHarness(t);
+  const result = await loop();
+  assert.equal(result.code, 0, result.stdout);
+  assert.ok(checks(result.stdout) >= 2, result.stdout);
+  assert.equal(world.sent.length, 1);
+  assert.deepEqual(saved().pending, []);
+  assert.ok(finished());
+});
+
+test('the loop posts nothing while the state cannot be saved', noBash, async (t) => {
+  const { world, loop, finished, git, state } = await loopHarness(t);
+  git('-C', state, 'remote', 'set-url', 'origin', `${state}/no-such-remote`);
+  const result = await loop({ INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' });
+  assert.equal(result.code, 1);
+  assert.equal(world.sent.length, 0);
+  assert.ok(finished()); // six failures in a row end the run early and hand over
+});
+
+test('the loop gives up on this machine after six failed checks in a row', noBash, async (t) => {
+  const { world, loop, finished } = await loopHarness(t);
+  world.rpcFail = true;
+  const result = await loop({ INTERVAL_SECONDS: '0', LOOP_SECONDS: '600' });
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout.match(/poll failed/g).length, 6);
+  assert.ok(finished());
+});
+
+test('the loop hands over early once main has moved on', noBash, async (t) => {
+  const { loop, checks, finished, git, remote, state } = await loopHarness(t);
+  git('-C', state, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '--allow-empty', '-m', 'main');
+  git('-C', state, 'push', '--quiet', remote, 'HEAD:refs/heads/main');
+  const result = await loop({ GITHUB_SHA: 'an-older-commit', LOOP_SECONDS: '600' });
+  assert.equal(result.code, 0, result.stdout);
+  assert.equal(checks(result.stdout), 1);
+  assert.ok(finished());
 });
