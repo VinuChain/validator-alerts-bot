@@ -1,7 +1,7 @@
 {
   "version": 1,
   "lastValidatorId": 37,
-  "lastEpoch": 8631,
+  "lastEpoch": 8632,
   "statuses": {
     "1": 8,
     "2": 8,
@@ -41,13 +41,9 @@
     "36": 0,
     "37": 0
   },
-  "down": {
-    "31": {
-      "lastAlertAt": 1798721108,
-      "offlineSeconds": 119528,
-      "reportedSeconds": 119528
-    }
-  },
-  "lastBlock": 15782267,
-  "pending": []
+  "down": {},
+  "lastBlock": 15783974,
+  "pending": [
+    "🟢 <b>Validator Back Online</b>\nValidator ID: <b>31</b>\nName: <code>anonymous</code>\nLast reported offline time: 1d 9h\nEpoch: 8632"
+  ]
 }
