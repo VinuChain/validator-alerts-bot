@@ -174,3 +174,22 @@ test('dry run sends nothing and saves nothing', async (t) => {
   assert.equal(world.sent.length, 0);
   assert.ok(!existsSync(stateFile));
 });
+
+test('a message Telegram can never accept is dropped, and later alerts still arrive', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  world.telegramError = { ok: false, error_code: 400, description: "Bad Request: can't parse entities" };
+  assert.equal((await once()).code, 1);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')).pending, []);
+  world.telegramError = null;
+  Object.assign(world, { epoch: 101, block: 17 });
+  world.validators[0].offline = 7200;
+  assert.equal((await once()).code, 0);
+  assert.equal(world.sent.length, 1);
+});
+
+test('a missing topic keeps the message for later', async (t) => {
+  const { world, once, stateFile } = await harness(t);
+  world.telegramError = { ok: false, error_code: 400, description: 'Bad Request: message thread not found' };
+  assert.equal((await once()).code, 1);
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).pending.length, 1);
+});

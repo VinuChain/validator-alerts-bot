@@ -3,7 +3,7 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { evaluate, renderMessages } from './src/alerts.mjs';
 import { createRpc, hasNameRecord, readChain } from './src/chain.mjs';
-import { createSender } from './src/telegram.mjs';
+import { createSender, Undeliverable } from './src/telegram.mjs';
 
 const env = process.env;
 const once = process.argv.includes('--once');
@@ -65,10 +65,19 @@ function saveState(state, pending) {
   renameSync(`${config.stateFile}.tmp`, config.stateFile);
 }
 
-/** Sends in order and records each success, so a failure never repeats what already arrived. */
+/**
+ * Sends in order and records each success, so a failure never repeats what already arrived.
+ * A message Telegram can never accept is logged and dropped, so it cannot block later alerts.
+ */
 async function deliver(state, pending) {
   while (pending.length) {
-    await send(pending[0]);
+    try {
+      await send(pending[0]);
+    } catch (error) {
+      if (!(error instanceof Undeliverable)) throw error;
+      log(`message dropped, ${error.message}: ${JSON.stringify(pending[0])}`);
+      process.exitCode = 1; // shows the run as failed, so someone looks
+    }
     pending.shift();
     saveState(state, pending);
   }
@@ -110,7 +119,7 @@ async function poll() {
   if (dryRun) {
     for (const message of messages) console.log(`\n${message}\n`);
     if (events.length) log(`would send: ${summary}`);
-  } else if (state !== previous) {
+  } else {
     saveState(state, messages); // queued before sending, so nothing is lost if a send fails
     await deliver(state, [...messages]);
     if (events.length) log(`sent: ${summary}`);

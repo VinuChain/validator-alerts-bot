@@ -1,5 +1,11 @@
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Telegram's answers about the text itself. Sending it again can never work. */
+const BAD_TEXT = /can't parse|message is too long|text must be|must be encoded|text is empty/i;
+
+/** The message can never be delivered. Other failures are worth retrying. */
+export class Undeliverable extends Error {}
+
 export function createSender({ token, chatId, threadId, apiBase = 'https://api.telegram.org' }) {
   return async function send(text) {
     for (let attempt = 1; ; attempt += 1) {
@@ -22,7 +28,9 @@ export function createSender({ token, chatId, threadId, apiBase = 'https://api.t
         await sleep(retryAfter * 1000);
         continue;
       }
-      throw new Error(`Telegram ${reply.error_code}: ${reply.description}`);
+      const message = `Telegram ${reply.error_code}: ${reply.description}`;
+      if (reply.error_code === 400 && BAD_TEXT.test(reply.description)) throw new Undeliverable(message);
+      throw new Error(message);
     }
   };
 }

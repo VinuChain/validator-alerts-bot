@@ -35,8 +35,9 @@ which is why it says "may".
 What has already been reported, and any message Telegram has not accepted yet, is
 kept in `state.json` on the `state` branch.
 
-A message is retried until Telegram accepts it. If Telegram accepts one but its
-reply is lost, that message is posted twice.
+A message is retried until Telegram accepts it, unless Telegram says its text can
+never be accepted: then it is logged and dropped. If Telegram accepts a message but
+its reply is lost, that message is posted twice.
 
 A failed run shows as failed in the Actions tab. GitHub disables schedules in public
 repositories after 60 days without repository activity, so if the topic goes quiet,

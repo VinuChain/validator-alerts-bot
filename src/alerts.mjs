@@ -5,9 +5,11 @@ const DOUBLESIGN_BIT = 1 << 7;
 /** Consensus needs more than two thirds of the stake, so warn well before a third is offline. */
 const STAKE_WARNING_PERCENT = 20;
 const MESSAGE_LIMIT = 4000;
+/** While a validator stays offline, its offline time grows by the time between two seals. */
+const SAME_OUTAGE_SLACK_SECONDS = 600;
 
 /**
- * @returns {{ events: object[], state: object }} `state` is `previous` itself when nothing changed.
+ * @returns {{ events: object[], state: object }} `state` is what to save.
  * With no previous state this takes a baseline: only what is wrong now is reported.
  */
 export function evaluate(previous, chain, { offlineThresholdSeconds, reminderSeconds, stallSeconds }) {
@@ -66,9 +68,12 @@ export function evaluate(previous, chain, { offlineThresholdSeconds, reminderSec
     if (!v.inSet) {
       delete down[v.id];
     } else if (v.offlineSeconds >= offlineThresholdSeconds) {
-      // Offline time that fell, or passed through a short reading, means it came back and dropped again.
+      // Less offline time than a continuous outage would show means it came back and dropped again.
       const again =
-        !tracked || v.offlineSeconds < tracked.offlineSeconds || tracked.offlineSeconds < offlineThresholdSeconds;
+        !tracked ||
+        tracked.offlineSeconds < offlineThresholdSeconds ||
+        v.offlineSeconds <
+          tracked.offlineSeconds + chain.epochEndTime - (tracked.readAt ?? tracked.lastAlertAt) - SAME_OUTAGE_SLACK_SECONDS;
       const due = again || chain.epochEndTime - tracked.lastAlertAt >= reminderSeconds;
       if (due) {
         const type = again ? 'down' : 'stillDown';
@@ -78,12 +83,13 @@ export function evaluate(previous, chain, { offlineThresholdSeconds, reminderSec
         lastAlertAt: due ? chain.epochEndTime : tracked.lastAlertAt,
         offlineSeconds: v.offlineSeconds,
         reportedSeconds: v.offlineSeconds,
+        readAt: chain.epochEndTime,
       };
     } else if (tracked && v.offlineSeconds === 0) {
       events.push({ type: 'recovered', validator: v, wasOfflineSeconds: tracked.reportedSeconds, ...context });
       delete down[v.id];
     } else if (tracked) {
-      down[v.id] = { ...tracked, offlineSeconds: v.offlineSeconds };
+      down[v.id] = { ...tracked, offlineSeconds: v.offlineSeconds, readAt: chain.epochEndTime };
     }
   }
 
@@ -94,11 +100,10 @@ export function evaluate(previous, chain, { offlineThresholdSeconds, reminderSec
     statuses,
     down,
     ...(stalled ? { stalled } : {}),
+    // Saved on every poll, so that a node stuck at an old block is refused rather than called a stall.
+    lastBlock: chain.block,
   };
-  // lastBlock moves only with a real change, so an idle poll saves nothing.
-  const { lastBlock, ...unchanged } = previous ?? {};
-  if (previous && JSON.stringify(state) === JSON.stringify(unchanged)) return { events, state: previous };
-  return { events, state: { ...state, lastBlock: chain.block } };
+  return { events, state };
 }
 
 const escapeHtml = (text) =>
@@ -131,7 +136,8 @@ export function telegramHandle({ contact, website } = {}) {
 /** Names are chosen by validators, so keep them short and inside <code>, which Telegram never links. */
 function nameLine(profile) {
   if (!profile) return null; // it has a record that could not be read: no line beats a wrong one
-  const name = (profile.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  // Cut by code point: half a character is not valid text.
+  const name = Array.from(String(profile.name ?? '').replace(/\s+/g, ' ').trim()).slice(0, 64).join('');
   return `Name: <code>${escapeHtml(name || 'anonymous')}</code>`;
 }
 
@@ -150,7 +156,7 @@ function renderEvent(event, profiles, explorerUrl) {
     ].join('\n');
   }
   if (type === 'chainResumed') {
-    return ['🟢 <b>VinuChain blocks are back</b>', `New blocks again after about ${formatDuration(event.seconds)}.`].join('\n');
+    return ['🟢 <b>VinuChain blocks are back</b>', `The gap was at most ${formatDuration(event.seconds)}.`].join('\n');
   }
   const profile = profiles.get(v.id);
   const who = [`Validator ID: <b>${v.id}</b>`, nameLine(profile), contactLine(profile)];

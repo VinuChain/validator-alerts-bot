@@ -55,11 +55,11 @@ test('a node that is behind is refused, so nothing is announced twice', () => {
   assert.throws(() => step(down, chain(5, [validator(1)], { block: 499 })), /RPC is behind/);
 });
 
-test('a poll with nothing new returns the same state', () => {
-  const state = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })])).state;
-  const again = step(state, chain(5, [validator(1)], { block: 900 }));
-  assert.equal(again.state, state);
-  assert.deepEqual(again.events, []);
+test('every poll moves lastBlock, so a stuck node the bot has seen past is refused', () => {
+  const state = step(null, chain(5, [validator(1)])).state;
+  const later = step(state, chain(5, [validator(1)], { block: 900 })).state;
+  assert.equal(later.lastBlock, 900);
+  assert.throws(() => step(later, chain(5, [validator(1)], { block: 600, now: 75_000 })), /RPC is behind/);
 });
 
 test('back online needs a reading of zero', () => {
@@ -71,6 +71,14 @@ test('back online needs a reading of zero', () => {
   assert.equal(back.events[0].wasOfflineSeconds, 40_000);
   // still offline after the short reading: it is a new outage
   assert.deepEqual(types(step(blip.state, chain(7, [validator(1, { offlineSeconds: 15_900 })]))), ['down:1']);
+});
+
+test('offline time that grew by less than the time between seals is a new outage', () => {
+  const down = step(null, chain(5, [validator(1, { offlineSeconds: 3600 })])).state;
+  assert.deepEqual(types(step(down, chain(6, [validator(1, { offlineSeconds: 12_600 })]))), ['down:1']);
+  assert.deepEqual(types(step(down, chain(6, [validator(1, { offlineSeconds: 18_000 })]))), []);
+  // after a seal the bot missed, the same outage is still the same outage
+  assert.deepEqual(types(step(down, chain(8, [validator(1, { offlineSeconds: 46_800 })]))), []);
 });
 
 test('offline time that fell is a new outage', () => {
@@ -190,6 +198,13 @@ test('only a Telegram username link becomes a tag', () => {
     assert.equal(telegramHandle({ contact: link }), null, link);
   }
   assert.equal(telegramHandle(undefined), null);
+});
+
+test('a long name is never cut in the middle of a character', () => {
+  const { events } = step(null, chain(5, [validator(1, { offlineSeconds: 4000 })]));
+  const [text] = renderMessages(events, new Map([[1, { name: 'a'.repeat(63) + '\u{1F600}\u{1F600}' }]]), 'https://x');
+  assert.ok(text.isWellFormed());
+  assert.match(text, /a\u{1F600}<\/code>/u);
 });
 
 test('the tag is added to every validator alert, outside <code>', () => {
