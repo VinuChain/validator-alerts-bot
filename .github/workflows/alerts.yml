@@ -1,26 +1,36 @@
 name: Validator alerts
 
 on:
+  # A live run keeps checking for 5.5 hours and then starts the next one. The schedule
+  # only restarts that chain if it breaks; GitHub often runs it hours late.
   schedule:
-    # Off the round minutes: GitHub delays or drops scheduled runs at busy times.
-    - cron: '7,17,27,37,47,57 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Print the messages in the log without posting or saving anything
+        description: Check once and print the messages in the log, without posting or saving
         type: boolean
         default: true
 
-permissions:
-  contents: write # saves what has been reported to the "state" branch
+permissions: {}
 
+# One live run at a time. A dry run does not wait behind it.
 concurrency:
-  group: validator-alerts
+  group: validator-alerts${{ inputs.dry_run && '-dry' || '' }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 355
+    permissions:
+      contents: write # saves what has been reported to the "state" branch
+    outputs:
+      finished: ${{ steps.loop.outputs.finished }}
+      unsent: ${{ steps.loop.outputs.unsent }}
+    env:
+      # Give up on a git transfer that has stopped moving, instead of waiting for ever.
+      GIT_HTTP_LOW_SPEED_LIMIT: 1
+      GIT_HTTP_LOW_SPEED_TIME: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -31,42 +41,86 @@ jobs:
       - name: Load saved state
         id: load
         run: |
-          refs=$(git ls-remote origin refs/heads/state) # a failed lookup stops the run here
+          retry="$GITHUB_WORKSPACE/.github/retry.sh"
+          refs=$(bash "$retry" git ls-remote origin refs/heads/state) # a failed lookup stops the run here
           git worktree add --quiet --detach ../state
           cd ../state
           if [ -n "$refs" ]; then
-            git fetch --quiet --depth=1 origin state
+            bash "$retry" git fetch --quiet --depth=1 origin state
             git checkout --quiet -B state FETCH_HEAD
           else
             git checkout --quiet --orphan state
             git rm -rfq .
           fi
 
-      # Messages are queued and saved before anything is posted. If the save is
-      # refused, nothing goes out, so nothing can repeat.
-      - name: Check validators
+      - name: Dry run
+        if: ${{ inputs.dry_run }}
         env:
           STATE_FILE: ../state/state.json
-          MODE: ${{ inputs.dry_run && '--dry-run' || '--queue' }}
-        run: node bot.mjs --once "$MODE"
+        run: node bot.mjs --once --dry-run
 
-      - name: Save queued messages
-        id: queued
-        # Also after a failed check, so that messages left over from an earlier run still go out.
-        if: ${{ !cancelled() && steps.load.outcome == 'success' && !inputs.dry_run }}
-        working-directory: ../state
-        run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
-
-      - name: Send to Telegram
-        id: send
-        if: ${{ !cancelled() && steps.queued.outcome == 'success' }}
+      - name: Check until it is time to hand over
+        id: loop
+        if: ${{ !inputs.dry_run }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           STATE_FILE: ../state/state.json
-        run: node bot.mjs --once --send
+        run: bash .github/run-loop.sh
 
       - name: Save what was sent
-        # Also after a failed or cancelled send: what did arrive must be remembered.
-        if: ${{ always() && steps.send.outcome != 'skipped' }}
+        # Also after a cancelled run: what did arrive must be remembered. Not once someone
+        # else has changed the state: that push can only be refused.
+        if: ${{ always() && steps.load.outcome == 'success' && !inputs.dry_run && steps.loop.outputs.state_moved != 'true' }}
         working-directory: ../state
         run: bash "$GITHUB_WORKSPACE/.github/save-state.sh"
+
+  # Separate jobs, so that only a few lines hold the right to start runs or write issues.
+  handover:
+    needs: check
+    # After a failure or a timeout too, but not after a cancel.
+    if: ${{ !cancelled() && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINISHED: ${{ needs.check.outputs.finished }}
+        run: |
+          # A run that never reached the end of its loop waits, so that a lasting fault
+          # cannot start runs one after another.
+          [ "$FINISHED" = true ] || sleep 600
+          start() { timeout -k 10 60 gh workflow run alerts.yml --repo "$GITHUB_REPOSITORY" --ref main -f dry_run=false; }
+          for wait in 5 15 30 60; do
+            start && exit 0
+            sleep "$wait"
+          done
+          start
+
+  report:
+    needs: [check, handover]
+    if: ${{ !cancelled() && !inputs.dry_run && (needs.check.result != 'success' || needs.handover.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # No checkout: a fault there must not cost the report. The script comes over the API.
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSIGNEE: ${{ vars.ALERT_ASSIGNEE }}
+          UNSENT: ${{ needs.check.outputs.unsent }}
+        run: |
+          report() {
+            timeout -k 10 60 gh api "repos/$GITHUB_REPOSITORY/contents/.github/report-failure.sh?ref=$GITHUB_SHA" \
+              -H 'Accept: application/vnd.github.raw' > report.sh && timeout -k 10 120 bash report.sh
+          }
+          for wait in 5 15 30 60; do
+            report && exit 0
+            sleep "$wait"
+          done
+          report
